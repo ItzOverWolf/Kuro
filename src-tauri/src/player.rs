@@ -141,6 +141,10 @@ fn handle_event(app: &AppHandle, id: u64, event: PlayerEvent) -> bool {
             }
             let _ = app.emit("player-fullscreen", fullscreen);
         }
+        // Pause, position, volume, tracks…: the player controls follow mpv.
+        PlayerEvent::Property(name, value) if is_current => {
+            let _ = app.emit("player-prop", serde_json::json!({ "name": name, "value": value }));
+        }
         PlayerEvent::Request(request) if embedded && request == "pip" => {
             let on = state.pip.lock().map(|p| p.is_none()).unwrap_or(false);
             let _ = set_pip(app, on);

@@ -5,15 +5,17 @@ use crate::db::{Db, Progress};
 use crate::model::*;
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryView {
+    /// One tile each. Shows on "my list" that aren't downloaded join the tile of their
+    /// series, or share a tile with the rest of their series that is on the list.
     pub franchises: Vec<FranchiseView>,
     pub continue_watching: Vec<ContinueItem>,
-    /// Shows on "my list" that have no files on disk.
-    pub list: Vec<ListItemView>,
+    /// Shows on my list not yet linked to their series (fetching info links them).
+    pub unlinked_list: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,6 +34,8 @@ pub struct FranchiseView {
     pub episode_count: usize,
     pub watched_count: usize,
     pub last_watched_at: Option<i64>,
+    /// Nothing of it is downloaded: every entry is a show on my list.
+    pub list_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +56,8 @@ pub struct EntryView {
     pub extras: Vec<EpisodeView>,
     pub watched_count: usize,
     pub last_watched_at: Option<i64>,
+    /// A show on my list, not downloaded (no episodes).
+    pub on_list: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,25 +86,18 @@ pub struct ContinueItem {
     pub resume: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListItemView {
-    pub media: Media,
-    pub status: String,
-    pub added_at: i64,
-}
-
 pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
     let progress = db.progress_all()?;
     let matches = db.matches()?;
     let media = db.media_all()?;
     let titles = db.episode_titles()?;
+    let links = db.series_links()?;
 
-    let mut views = Vec::with_capacity(franchises.len());
+    let mut tiles: Vec<Tile> = Vec::with_capacity(franchises.len());
     let mut on_disk: HashSet<i64> = HashSet::new();
 
     for f in franchises {
-        let mut entries: Vec<EntryView> = f
+        let entries: Vec<EntryView> = f
             .entries
             .iter()
             .map(|e| {
@@ -151,75 +150,188 @@ pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
                     extras,
                     watched_count,
                     last_watched_at,
+                    on_list: false,
                 }
             })
             .collect();
-
-        // Series first, then movies, then specials; each in release order.
-        // AniList's format wins over our guess from the folder name (an "OVA" folder of
-        // numbered files is still a special).
-        entries.sort_by_cached_key(|e| {
-            let format = e.media.as_ref().and_then(|m| m.format.as_deref());
-            let rank = match (format, e.kind) {
-                (Some("TV" | "TV_SHORT" | "ONA"), _) => 0,
-                (Some("MOVIE"), _) => 1,
-                (Some(_), _) => 2,
-                (None, Kind::Series) => 0,
-                (None, Kind::Movie) => 1,
-                (None, Kind::Special) => 2,
-            };
-            (
-                rank,
-                e.media.as_ref().and_then(|m| m.start_date).unwrap_or(u32::MAX),
-                e.season.unwrap_or(u32::MAX),
-                e.title.to_lowercase(),
-            )
-        });
-
-        let with_cover = entries.iter().find_map(|e| e.media.as_ref().filter(|m| m.cover_url.is_some()));
-        let with_banner = entries.iter().find_map(|e| e.media.as_ref().filter(|m| m.banner_url.is_some()));
-
-        views.push(FranchiseView {
+        tiles.push(Tile {
             key: f.key.clone(),
             title: f.title.clone(),
             path: path_key(&f.path),
-            cover_path: with_cover.and_then(|m| m.cover_path.clone()),
-            cover_url: with_cover.and_then(|m| m.cover_url.clone()),
-            banner_path: with_banner.and_then(|m| m.banner_path.clone()),
-            banner_url: with_banner.and_then(|m| m.banner_url.clone()),
-            color: with_cover.and_then(|m| m.color.clone()),
-            year: entries
-                .iter()
-                .find_map(|e| e.media.as_ref().and_then(|m| m.season_year)),
-            episode_count: entries.iter().map(|e| e.episodes.len()).sum(),
-            watched_count: entries.iter().map(|e| e.watched_count).sum(),
-            last_watched_at: entries.iter().filter_map(|e| e.last_watched_at).max(),
             entries,
+            list_only: false,
         });
     }
+
+    // Which tile each series lives in: the first downloaded show with a title of it.
+    let mut series = Series::new(&links);
+    let mut tile_of: HashMap<i64, usize> = HashMap::new();
+    for (i, t) in tiles.iter().enumerate() {
+        for m in t.entries.iter().filter_map(|e| e.media.as_ref()) {
+            tile_of.entry(series.root(m.id)).or_insert(i);
+        }
+    }
+
+    // Shows on my list that aren't downloaded join that tile, or share one per series.
+    let mut unlinked_list = 0;
+    for row in db.list()? {
+        if on_disk.contains(&row.anilist_id) {
+            continue;
+        }
+        let Some(m) = media.get(&row.anilist_id) else { continue };
+        if !links.contains_key(&m.id) {
+            unlinked_list += 1;
+        }
+        let root = series.root(m.id);
+        let i = *tile_of.entry(root).or_insert_with(|| {
+            tiles.push(Tile {
+                key: format!("list:{root}"),
+                title: String::new(),
+                path: String::new(),
+                entries: Vec::new(),
+                list_only: true,
+            });
+            tiles.len() - 1
+        });
+        tiles[i].entries.push(list_entry(m));
+    }
+
+    let views: Vec<FranchiseView> = tiles.into_iter().map(franchise_view).collect();
 
     let mut continue_watching: Vec<ContinueItem> = views.iter().filter_map(next_up).collect();
     continue_watching.sort_by_key(|c| std::cmp::Reverse(c.last_watched_at));
     continue_watching.truncate(12);
 
-    let list = db
-        .list()?
-        .into_iter()
-        .filter(|row| !on_disk.contains(&row.anilist_id))
-        .filter_map(|row| {
-            Some(ListItemView {
-                media: media.get(&row.anilist_id)?.clone(),
-                status: row.status,
-                added_at: row.added_at,
-            })
-        })
-        .collect();
-
     Ok(LibraryView {
         franchises: views,
         continue_watching,
-        list,
+        unlinked_list,
     })
+}
+
+/// A tile before its summary (cover, counts) is worked out.
+struct Tile {
+    key: String,
+    title: String,
+    path: String,
+    entries: Vec<EntryView>,
+    list_only: bool,
+}
+
+fn franchise_view(t: Tile) -> FranchiseView {
+    let mut entries = t.entries;
+    // Series first, then movies, then specials; each in release order.
+    // AniList's format wins over our guess from the folder name (an "OVA" folder of
+    // numbered files is still a special).
+    entries.sort_by_cached_key(|e| {
+        let format = e.media.as_ref().and_then(|m| m.format.as_deref());
+        let rank = match (format, e.kind) {
+            (Some("TV" | "TV_SHORT" | "ONA"), _) => 0,
+            (Some("MOVIE"), _) => 1,
+            (Some(_), _) => 2,
+            (None, Kind::Series) => 0,
+            (None, Kind::Movie) => 1,
+            (None, Kind::Special) => 2,
+        };
+        (
+            rank,
+            e.media.as_ref().and_then(|m| m.start_date).unwrap_or(u32::MAX),
+            e.season.unwrap_or(u32::MAX),
+            e.title.to_lowercase(),
+        )
+    });
+
+    let with_cover = entries.iter().find_map(|e| e.media.as_ref().filter(|m| m.cover_url.is_some()));
+    let with_banner = entries.iter().find_map(|e| e.media.as_ref().filter(|m| m.banner_url.is_some()));
+    // A tile of list shows is named after its first season.
+    let title = if t.list_only {
+        entries.first().map(|e| e.title.clone()).unwrap_or_default()
+    } else {
+        t.title
+    };
+
+    FranchiseView {
+        key: t.key,
+        title,
+        path: t.path,
+        cover_path: with_cover.and_then(|m| m.cover_path.clone()),
+        cover_url: with_cover.and_then(|m| m.cover_url.clone()),
+        banner_path: with_banner.and_then(|m| m.banner_path.clone()),
+        banner_url: with_banner.and_then(|m| m.banner_url.clone()),
+        color: with_cover.and_then(|m| m.color.clone()),
+        year: entries.iter().find_map(|e| e.media.as_ref().and_then(|m| m.season_year)),
+        episode_count: entries.iter().map(|e| e.episodes.len()).sum(),
+        watched_count: entries.iter().map(|e| e.watched_count).sum(),
+        last_watched_at: entries.iter().filter_map(|e| e.last_watched_at).max(),
+        list_only: t.list_only,
+        entries,
+    }
+}
+
+/// A show on my list, shown as an entry with no episodes.
+fn list_entry(m: &Media) -> EntryView {
+    EntryView {
+        key: format!("list:{}", m.id),
+        title: m.title.clone(),
+        kind: match m.format.as_deref() {
+            Some("MOVIE") => Kind::Movie,
+            Some("TV" | "TV_SHORT" | "ONA") | None => Kind::Series,
+            Some(_) => Kind::Special,
+        },
+        season: None,
+        audio: Audio::Unknown,
+        path: String::new(),
+        media: Some(m.clone()),
+        match_checked: true,
+        match_locked: true,
+        episodes: Vec::new(),
+        extras: Vec::new(),
+        watched_count: 0,
+        last_watched_at: None,
+        on_list: true,
+    }
+}
+
+/// Sorts AniList ids into series using the stored links. A series is named by its
+/// lowest id, so the name doesn't depend on which title was looked up first.
+struct Series {
+    parent: HashMap<i64, i64>,
+}
+
+impl Series {
+    fn new(links: &HashMap<i64, Vec<i64>>) -> Self {
+        let mut s = Self { parent: HashMap::new() };
+        for (&a, linked) in links {
+            for &b in linked {
+                s.join(a, b);
+            }
+        }
+        s
+    }
+
+    fn root(&mut self, id: i64) -> i64 {
+        let mut r = id;
+        while let Some(&p) = self.parent.get(&r) {
+            if p == r {
+                break;
+            }
+            r = p;
+        }
+        // Point everything on the way straight at the root, for next time.
+        let mut cur = id;
+        while cur != r {
+            let next = self.parent.insert(cur, r).unwrap_or(r);
+            cur = next;
+        }
+        r
+    }
+
+    fn join(&mut self, a: i64, b: i64) {
+        let (ra, rb) = (self.root(a), self.root(b));
+        if ra != rb {
+            self.parent.insert(ra.max(rb), ra.min(rb));
+        }
+    }
 }
 
 /// What to play next in a franchise: the half-watched episode you last touched,
@@ -285,4 +397,79 @@ pub fn find_entry<'a>(franchises: &'a [Franchise], key: &str) -> Option<&'a Entr
 /// Every entry, for bulk metadata fetching.
 pub fn all_entries(franchises: &[Franchise]) -> Vec<Entry> {
     franchises.iter().flat_map(|f| f.entries.iter().cloned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn media(id: i64, title: &str, format: &str, start: u32) -> Media {
+        Media {
+            id,
+            title: title.into(),
+            format: Some(format.into()),
+            start_date: Some(start),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn list_shows_group_by_series() {
+        let db = Db::open_in_memory().unwrap();
+        for m in [
+            media(1, "Titan", "TV", 20130407),
+            media(2, "Titan S2", "TV", 20170401),
+            media(3, "Titan S3", "TV", 20180723),
+            media(10, "Loner", "TV", 20150101),
+            media(20, "Rascal", "TV", 20181004),
+            media(21, "Rascal Movie", "MOVIE", 20190615),
+        ] {
+            db.save_media(&m).unwrap();
+        }
+        // Season 2 isn't on the list, but both neighbours link to it.
+        db.save_series_links(1, &[2]).unwrap();
+        db.save_series_links(3, &[2]).unwrap();
+        db.save_series_links(21, &[20]).unwrap();
+        for id in [3, 1, 10, 21] {
+            db.add_to_list(id).unwrap();
+        }
+        db.set_match("rascal-s1", Some(20), false).unwrap();
+        let on_disk = Franchise {
+            key: "rascal".into(),
+            title: "Rascal Does Not Dream Series".into(),
+            path: PathBuf::from("D:/Anime/Rascal"),
+            entries: vec![Entry {
+                key: "rascal-s1".into(),
+                title: "Rascal".into(),
+                search_title: "Rascal".into(),
+                kind: Kind::Series,
+                season: Some(1),
+                year: None,
+                audio: Audio::Sub,
+                path: PathBuf::from("D:/Anime/Rascal/S1"),
+                episodes: vec![Episode { number: Some(1.0), title: None, path: PathBuf::from("D:/Anime/Rascal/S1/01.mkv") }],
+                extras: vec![],
+            }],
+        };
+
+        let lib = build(&[on_disk], &db).unwrap();
+        let tiles: Vec<(&str, bool, Vec<&str>)> = lib
+            .franchises
+            .iter()
+            .map(|f| (f.key.as_str(), f.list_only, f.entries.iter().map(|e| e.title.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            tiles,
+            vec![
+                ("rascal", false, vec!["Rascal", "Rascal Movie"]),
+                ("list:1", true, vec!["Titan", "Titan S3"]),
+                ("list:10", true, vec!["Loner"]),
+            ]
+        );
+        assert_eq!(lib.franchises[1].title, "Titan");
+        assert!(lib.franchises[0].entries[1].on_list);
+        // Loner was never looked up.
+        assert_eq!(lib.unlinked_list, 1);
+    }
 }

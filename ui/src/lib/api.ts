@@ -60,6 +60,8 @@ export interface EntryView {
   extras: EpisodeView[];
   watchedCount: number;
   lastWatchedAt: number | null;
+  /** A show on my list, not downloaded (no episodes). */
+  onList: boolean;
 }
 
 export interface FranchiseView {
@@ -76,8 +78,8 @@ export interface FranchiseView {
   episodeCount: number;
   watchedCount: number;
   lastWatchedAt: number | null;
-  /** Set (UI-side) for "my list" shows that are not on disk. */
-  listId?: number;
+  /** Nothing of it is downloaded: every entry is a show on my list. */
+  listOnly: boolean;
 }
 
 export interface ContinueItem {
@@ -93,16 +95,12 @@ export interface ContinueItem {
   resume: boolean;
 }
 
-export interface ListItem {
-  media: Media;
-  status: string;
-  addedAt: number;
-}
-
 export interface LibraryView {
+  /** One tile each; shows on my list are grouped by series (and join a downloaded series). */
   franchises: FranchiseView[];
   continueWatching: ContinueItem[];
-  list: ListItem[];
+  /** Shows on my list not linked to their series yet; fetching info links them. */
+  unlinkedList: number;
 }
 
 export interface LibraryFolder {
@@ -118,6 +116,45 @@ export interface Settings {
   /** Play inside Kuro's window; off = a separate mpv window. */
   embeddedPlayer: boolean;
   titleLanguage: "english" | "romaji";
+  /** Shown in the MyAnimeList tab. */
+  malUsername: string | null;
+}
+
+/** One anime on your MyAnimeList list. */
+export interface MalEntry {
+  id: number;
+  title: string;
+  titleEnglish: string | null;
+  /** 1 watching, 2 completed, 3 on hold, 4 dropped, 6 plan to watch */
+  status: number;
+  /** 0 = not scored */
+  score: number;
+  watched: number;
+  /** 0 = not known yet */
+  episodes: number;
+  format: string;
+  /** 1 airing, 2 finished, 3 not yet aired */
+  airing: number;
+  year: number | null;
+  rewatching: boolean;
+  updatedAt: number;
+  coverUrl: string | null;
+  coverPath: string | null;
+}
+
+export interface MalList {
+  username: string;
+  fetchedAt: number;
+  entries: MalEntry[];
+}
+
+export interface MalView {
+  username: string | null;
+  /** Fresh when `online`, otherwise the saved copy (if any). */
+  list: MalList | null;
+  online: boolean;
+  offline: boolean;
+  error: string | null;
 }
 
 /** Physical pixels inside the window, for the in-window player. */
@@ -155,7 +192,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 function browserPreview<T>(cmd: string): Promise<T> {
   const mock = (window as any).__KURO_MOCK__ ?? {};
   const empty: Record<string, unknown> = {
-    get_library: mock.library ?? { franchises: [], continueWatching: [], list: [] },
+    get_library: mock.library ?? { franchises: [], continueWatching: [], unlinkedList: 0 },
     get_settings: mock.settings ?? {
       folders: [],
       mpvPath: null,
@@ -163,10 +200,12 @@ function browserPreview<T>(cmd: string): Promise<T> {
       fullscreen: true,
       embeddedPlayer: true,
       titleLanguage: "english",
+      malUsername: null,
       mpvFound: null,
       dataDir: "(browser preview)",
     },
     search_anime: [],
+    mal_list: mock.mal ?? { username: null, list: null, online: false, offline: false, error: null },
     fetch_metadata: { matched: 0, unmatched: [], errors: [], offline: false },
   };
   return Promise.resolve(empty[cmd] as T);
@@ -189,6 +228,11 @@ export const api = {
   playerCommand: (args: unknown[]) => invoke<void>("player_command", { args }),
   playerPip: (on: boolean) => invoke<void>("player_pip", { on }),
   reveal: (path: string) => invoke<void>("reveal", { path }),
+  /** Your MyAnimeList list: with `refresh`, downloaded first (falls back to the saved copy). */
+  malList: (refresh: boolean) => invoke<MalView>("mal_list", { refresh }),
+  /** Username or list link; "" clears it. Returns the cleaned-up username. */
+  setMalUser: (input: string) => invoke<string | null>("set_mal_user", { input }),
+  openMal: (id: number) => invoke<void>("open_mal", { id }),
   pickFolder: async (): Promise<string | null> =>
     inTauri ? ((await open({ directory: true, multiple: false })) as string | null) : null,
   pickMpv: async (): Promise<string | null> =>
@@ -196,6 +240,13 @@ export const api = {
       ? ((await open({ multiple: false, filters: [{ name: "mpv", extensions: ["exe"] }] })) as string | null)
       : null,
 };
+
+/** Like `on`, but resolves once the listener is registered, so no early event is missed. */
+export async function onReady<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
+  if (!inTauri) return () => {};
+  const off = await listen<T>(event, (e) => handler(e.payload));
+  return off;
+}
 
 /** Subscribe to an event from Rust; returns an unsubscribe function. */
 export function on<T>(event: string, handler: (payload: T) => void): () => void {
@@ -218,42 +269,4 @@ export function img(path: string | null | undefined, url: string | null | undefi
 export function mediaTitle(m: Media | null | undefined, lang: string, fallback = ""): string {
   if (!m) return fallback;
   return (lang === "romaji" ? m.titleRomaji ?? m.title : m.titleEnglish ?? m.title) || fallback;
-}
-
-/** Show a "my list" item with the same tile/detail components as downloaded shows. */
-export function listAsFranchise(item: ListItem): FranchiseView {
-  const m = item.media;
-  const key = `list:${m.id}`;
-  return {
-    key,
-    title: m.title,
-    path: "",
-    entries: [
-      {
-        key,
-        title: m.title,
-        kind: m.format === "MOVIE" ? "movie" : "series",
-        season: null,
-        audio: "unknown",
-        path: "",
-        media: m,
-        matchChecked: true,
-        matchLocked: true,
-        episodes: [],
-        extras: [],
-        watchedCount: 0,
-        lastWatchedAt: null,
-      },
-    ],
-    coverPath: m.coverPath,
-    coverUrl: m.coverUrl,
-    bannerPath: m.bannerPath,
-    bannerUrl: m.bannerUrl,
-    color: m.color,
-    year: m.seasonYear,
-    episodeCount: 0,
-    watchedCount: 0,
-    lastWatchedAt: null,
-    listId: m.id,
-  };
 }

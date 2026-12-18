@@ -7,8 +7,10 @@
   const cover = $derived(img(f.coverPath, f.coverUrl));
   const progress = $derived(f.episodeCount ? f.watchedCount / f.episodeCount : 0);
   const sub = $derived(
-    f.listId
-      ? "Not downloaded"
+    f.listOnly
+      ? f.entries.length > 1
+        ? `${f.entries.length} titles · not downloaded`
+        : "Not downloaded"
       : f.watchedCount && f.watchedCount >= f.episodeCount
         ? "Completed"
         : f.watchedCount
@@ -18,7 +20,7 @@
   let failed = $state(false);
 </script>
 
-<button class="tile" class:dim={!!f.listId} style="--h: {hue(f.title)}" {onclick} title={f.title}>
+<button class="tile" class:dim={f.listOnly} style="--h: {hue(f.title)}" {onclick} title={f.title}>
   {#if cover && !failed}
     <img src={cover} alt="" loading="lazy" onerror={() => (failed = true)} />
   {:else}
@@ -29,7 +31,7 @@
     <div class="t">{f.title}</div>
     <div class="s">{sub}</div>
   </div>
-  {#if f.listId}
+  {#if f.listOnly}
     <span class="pill tag">My list</span>
   {/if}
   {#if progress > 0}

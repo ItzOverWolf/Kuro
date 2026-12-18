@@ -21,6 +21,25 @@ pub const SCRIPT: &str = include_str!("../player/kuro.lua");
 /// How often (at most) progress is reported while playing.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 
+/// mpv properties the player controls show, passed on as [`PlayerEvent::Property`].
+const UI_PROPS: &[&str] = &[
+    "path",
+    "pause",
+    "time-pos",
+    "duration",
+    "volume",
+    "mute",
+    "speed",
+    "aid",
+    "sid",
+    "track-list",
+    "chapter-list",
+    "playlist-pos",
+    "playlist-count",
+];
+/// The position changes every frame; the controls only need a few updates a second.
+const UI_TIME_EVERY: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone)]
 pub struct PlayRequest {
     pub mpv: PathBuf,
@@ -47,6 +66,8 @@ pub enum PlayerEvent {
     /// kuro.lua asks the host app for something it can't do itself when embedded
     /// (`script-message kuro-app <request>`), e.g. "pip".
     Request(String),
+    /// A property the player controls show changed (pause, volume, tracks… see `UI_PROPS`).
+    Property(String, Value),
     /// mpv closed.
     Closed,
 }
@@ -159,8 +180,9 @@ pub async fn play(req: PlayRequest) -> Result<(PlayerHandle, mpsc::UnboundedRece
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
-    for (id, prop) in [(1, "path"), (2, "time-pos"), (3, "duration"), (4, "fullscreen")] {
-        let _ = cmd_tx.send(json!({ "command": ["observe_property", id, prop] }));
+    let watched = ["fullscreen"].iter().chain(UI_PROPS);
+    for (id, prop) in watched.enumerate() {
+        let _ = cmd_tx.send(json!({ "command": ["observe_property", id + 1, prop] }));
     }
 
     tokio::spawn(async move {
@@ -197,17 +219,24 @@ struct Tracker {
     position: f64,
     duration: f64,
     last_report: Option<Instant>,
+    last_ui_time: Option<Instant>,
+    /// Paused: the position only changes when you seek, so every change is passed on.
+    paused: bool,
 }
 
 impl Tracker {
     fn handle(&mut self, v: &Value, tx: &mpsc::UnboundedSender<PlayerEvent>) {
+        if v["event"] == "property-change" {
+            self.forward(v, tx);
+        }
         match v["event"].as_str() {
             Some("property-change") => match v["name"].as_str() {
                 Some("path") => {
                     let new = v["data"].as_str().map(str::to_string);
                     if new != self.path {
                         self.flush(tx);
-                        *self = Tracker { path: new, ..Default::default() };
+                        // mpv stays paused across files.
+                        *self = Tracker { path: new, paused: self.paused, ..Default::default() };
                     }
                 }
                 Some("time-pos") => {
@@ -247,6 +276,28 @@ impl Tracker {
             }
             _ => {}
         }
+    }
+
+    /// Pass on what the player controls show; while playing, the position only a few
+    /// times a second (a held-back value is replaced by the next frame's moments later).
+    fn forward(&mut self, v: &Value, tx: &mpsc::UnboundedSender<PlayerEvent>) {
+        let Some(name) = v["name"].as_str().filter(|n| UI_PROPS.contains(n)) else { return };
+        if name == "pause" {
+            self.paused = v["data"].as_bool().unwrap_or(false);
+            if self.paused {
+                // The last position before pausing may have been held back.
+                let _ = tx.send(PlayerEvent::Property("pause".into(), json!(true)));
+                let _ = tx.send(PlayerEvent::Property("time-pos".into(), json!(self.position)));
+                return;
+            }
+        }
+        if name == "time-pos" && !self.paused {
+            if self.last_ui_time.is_some_and(|t| t.elapsed() < UI_TIME_EVERY) {
+                return;
+            }
+            self.last_ui_time = Some(Instant::now());
+        }
+        let _ = tx.send(PlayerEvent::Property(name.to_string(), v["data"].clone()));
     }
 
     fn flush(&mut self, tx: &mpsc::UnboundedSender<PlayerEvent>) {
@@ -318,9 +369,38 @@ mod tests {
         t.handle(&ev(r#"{"event":"end-file","reason":"eof"}"#), &tx);
         t.handle(&ev(r#"{"event":"property-change","name":"path","data":"D:\\b.mkv"}"#), &tx);
 
-        assert!(matches!(rx.try_recv().unwrap(), PlayerEvent::Progress { position, .. } if position == 12.5));
-        assert!(matches!(rx.try_recv().unwrap(), PlayerEvent::Finished { path, .. } if path == "D:\\a.mkv"));
-        assert!(matches!(rx.try_recv().unwrap(), PlayerEvent::Progress { path, .. } if path == "D:\\a.mkv"));
+        let mut rx = std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| !matches!(e, PlayerEvent::Property(..)));
+        assert!(matches!(rx.next().unwrap(), PlayerEvent::Progress { position, .. } if position == 12.5));
+        assert!(matches!(rx.next().unwrap(), PlayerEvent::Finished { path, .. } if path == "D:\\a.mkv"));
+        assert!(matches!(rx.next().unwrap(), PlayerEvent::Progress { path, .. } if path == "D:\\a.mkv"));
+    }
+
+    #[test]
+    fn tracker_forwards_control_state_and_throttles_position() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut t = Tracker::default();
+        let ev = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        // Playing: the second position, a frame later, is held back.
+        t.handle(&ev(r#"{"event":"property-change","name":"time-pos","data":1.0}"#), &tx);
+        t.handle(&ev(r#"{"event":"property-change","name":"time-pos","data":1.04}"#), &tx);
+        t.handle(&ev(r#"{"event":"property-change","name":"hwdec-current","data":"d3d11va"}"#), &tx);
+        // Paused: a seek's positions all go through, however close together.
+        t.handle(&ev(r#"{"event":"property-change","name":"pause","data":true}"#), &tx);
+        t.handle(&ev(r#"{"event":"property-change","name":"time-pos","data":11.04}"#), &tx);
+        t.handle(&ev(r#"{"event":"property-change","name":"time-pos","data":1.04}"#), &tx);
+
+        let props: Vec<PlayerEvent> =
+            std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| matches!(e, PlayerEvent::Property(..))).collect();
+        assert_eq!(
+            props,
+            vec![
+                PlayerEvent::Property("time-pos".into(), json!(1.0)),
+                PlayerEvent::Property("pause".into(), json!(true)),
+                PlayerEvent::Property("time-pos".into(), json!(1.04)),
+                PlayerEvent::Property("time-pos".into(), json!(11.04)),
+                PlayerEvent::Property("time-pos".into(), json!(1.04)),
+            ]
+        );
     }
 
     #[test]

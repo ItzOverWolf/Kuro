@@ -50,13 +50,13 @@
       if (!matches(t, q)) return false;
       switch (filter) {
         case "watching":
-          return !t.listId && t.watchedCount > 0 && t.watchedCount < t.episodeCount;
+          return !t.listOnly && t.watchedCount > 0 && t.watchedCount < t.episodeCount;
         case "new":
-          return !t.listId && t.watchedCount === 0;
+          return !t.listOnly && t.watchedCount === 0;
         case "done":
-          return !t.listId && t.episodeCount > 0 && t.watchedCount >= t.episodeCount;
+          return !t.listOnly && t.episodeCount > 0 && t.watchedCount >= t.episodeCount;
         case "list":
-          return !!t.listId;
+          return t.listOnly;
         default:
           return true;
       }

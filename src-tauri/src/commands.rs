@@ -2,7 +2,8 @@
 
 use crate::player::{SavedWindow, Session};
 use kuro_core::library::{self, LibraryView};
-use kuro_core::metadata::{FetchReport, Metadata};
+use kuro_core::mal::{self, MalList};
+use kuro_core::metadata::{self, FetchReport, Metadata};
 use kuro_core::mpv;
 use kuro_core::{Db, Franchise, Media, Settings};
 use serde::Serialize;
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
 pub struct AppState {
     pub db: Mutex<Db>,
@@ -200,4 +202,80 @@ pub async fn add_to_list(state: State<'_, AppState>, anilist_id: i64) -> CmdResu
 #[tauri::command]
 pub fn remove_from_list(state: State<'_, AppState>, anilist_id: i64) -> CmdResult<()> {
     state.db.lock().map_err(err)?.remove_from_list(anilist_id).map_err(err)
+}
+
+// ---- MyAnimeList ------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MalView {
+    /// Your MyAnimeList username, when one is set.
+    username: Option<String>,
+    /// The newest copy we have: from this call when it reached MyAnimeList, else the saved one.
+    list: Option<MalList>,
+    /// This call downloaded a fresh copy.
+    online: bool,
+    /// This call couldn't reach MyAnimeList (no internet).
+    offline: bool,
+    /// Any other problem: no such user, a private list…
+    error: Option<String>,
+}
+
+/// Your MyAnimeList list. With `refresh` it is downloaded first; when that fails, the
+/// saved copy comes back with the reason.
+#[tauri::command]
+pub async fn mal_list(app: AppHandle, refresh: bool) -> CmdResult<MalView> {
+    let state = app.state::<AppState>();
+    let username = state.settings()?.mal_username.filter(|u| !u.is_empty());
+    let mut view = MalView { username: username.clone(), list: None, online: false, offline: false, error: None };
+    let Some(user) = username else { return Ok(view) };
+
+    if refresh {
+        match state.meta.mal_list(&user).await {
+            Ok(entries) => {
+                let list = MalList { username: user.clone(), fetched_at: kuro_core::db::now(), entries };
+                state.db.lock().map_err(err)?.save_mal_list(&list).map_err(err)?;
+                view.online = true;
+                // Covers download in the background; until then they load from MyAnimeList.
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    app.state::<AppState>().meta.cache_mal_covers(&list.entries).await;
+                });
+            }
+            Err(e) if metadata::is_offline(&e) => view.offline = true,
+            Err(e) => view.error = Some(err(e)),
+        }
+    }
+
+    let mut list = state.db.lock().map_err(err)?.mal_list(&user).map_err(err)?;
+    for e in list.iter_mut().flat_map(|l| l.entries.iter_mut()) {
+        let path = state.meta.mal_cover_path(e.id);
+        if path.exists() {
+            e.cover_path = Some(path.display().to_string());
+        }
+    }
+    view.list = list;
+    Ok(view)
+}
+
+/// Set your MyAnimeList username (a profile or list link works too), or clear it with "".
+#[tauri::command]
+pub fn set_mal_user(state: State<'_, AppState>, input: String) -> CmdResult<Option<String>> {
+    let name = match input.trim() {
+        "" => None,
+        s => Some(mal::username(s).ok_or("That doesn't look like a MyAnimeList username or list link")?),
+    };
+    let db = state.db.lock().map_err(err)?;
+    let mut settings = db.settings().map_err(err)?;
+    settings.mal_username = name.clone();
+    db.save_settings(&settings).map_err(err)?;
+    Ok(name)
+}
+
+/// Open an anime's page on MyAnimeList in your browser.
+#[tauri::command]
+pub fn open_mal(app: AppHandle, id: i64) -> CmdResult<()> {
+    app.opener()
+        .open_url(format!("https://myanimelist.net/anime/{id}"), None::<&str>)
+        .map_err(err)
 }

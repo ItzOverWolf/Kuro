@@ -24,6 +24,19 @@
     await save();
   }
 
+  let malInput = $state(settings.malUsername ?? "");
+  let malError = $state("");
+  async function saveMal(e: SubmitEvent) {
+    e.preventDefault();
+    malError = "";
+    try {
+      malInput = (await api.setMalUser(malInput)) ?? "";
+      settings = await api.settings();
+    } catch (err) {
+      malError = String(err);
+    }
+  }
+
   async function browseMpv() {
     const p = await api.pickMpv();
     if (p) {
@@ -95,6 +108,21 @@
       In the player: <kbd>Ctrl</kbd>+<kbd>P</kbd> mini player (picture-in-picture) · <kbd>Ctrl</kbd>+<kbd>D</kbd> Sub/Dub ·
       <kbd>J</kbd> next subtitle · <kbd>#</kbd> next audio track · <kbd>[</kbd> <kbd>]</kbd> speed ·
       <kbd>Space</kbd> pause · <kbd>F</kbd> fullscreen
+    </p>
+  </section>
+
+  <section>
+    <h2>MyAnimeList</h2>
+    <div class="list">
+      <form class="row" onsubmit={saveMal}>
+        <span class="label">Username</span>
+        <input class="text grow" bind:value={malInput} placeholder="Your username, or the link to your list" spellcheck="false" />
+        <button class="btn ghost" disabled={malInput.trim() === (settings.malUsername ?? "")}>Save</button>
+      </form>
+    </div>
+    {#if malError}<p class="error small">{malError}</p>{/if}
+    <p class="faint small">
+      Your list shows in the MyAnimeList tab. It has to be public on MyAnimeList; Kuro keeps the last copy so it still shows offline.
     </p>
   </section>
 
@@ -214,6 +242,21 @@
     width: 18px;
     height: 18px;
     accent-color: var(--accent);
+  }
+  .text {
+    min-width: 0;
+    height: 34px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    outline: 0;
+  }
+  .text:focus {
+    border-color: var(--surface-3);
+  }
+  .error {
+    color: var(--bad, #ff6b6b);
   }
   select {
     height: 32px;

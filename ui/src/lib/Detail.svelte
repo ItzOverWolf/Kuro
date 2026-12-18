@@ -134,6 +134,8 @@
   });
 
   const media = $derived(group?.media ?? null);
+  /** The picked season is on your list but not downloaded. */
+  const listGroup = $derived(!!group && group.sources.every((s) => s.onList));
   const banner = $derived(img(media?.bannerPath, media?.bannerUrl) ?? img(franchise.bannerPath, franchise.bannerUrl));
   const cover = $derived(img(media?.coverPath, media?.coverUrl) ?? img(franchise.coverPath, franchise.coverUrl));
   const isMovie = $derived(media?.format === "MOVIE" || (source?.kind === "movie" && rows.length <= 1));
@@ -177,10 +179,14 @@
   }
 
   async function removeFromList() {
-    if (!franchise.listId) return;
-    await api.removeFromList(franchise.listId);
+    const id = group?.media?.id;
+    if (!listGroup || id == null) return;
+    await api.removeFromList(id);
+    notify(`Removed ${group!.title} from your list`);
+    pickedId = null;
+    // The last list show of a tile with nothing downloaded: the tile is gone.
+    if (franchise.listOnly && groups.length <= 1) onBack();
     onChanged();
-    onBack();
   }
 
   const facts = $derived(
@@ -241,7 +247,7 @@
           <span class="pill">Sub</span>
         {/if}
 
-        {#if franchise.listId}
+        {#if listGroup}
           <button class="btn" onclick={removeFromList}>Remove from my list</button>
         {:else}
           {#if source}
@@ -265,7 +271,7 @@
       </div>
 
       <div class="stats muted">
-        {#if franchise.listId}
+        {#if listGroup}
           On your list · not downloaded yet
         {:else if !media && source && !source.matchChecked}
           Looking up info…
@@ -294,12 +300,14 @@
         {@const c = img(g.media?.coverPath, g.media?.coverUrl)}
         {@const eps = g.sources[0]?.episodes ?? []}
         {@const w = eps.filter((e) => e.progress?.watched).length}
-        <button class="season" class:on={g.id === group?.id} onclick={() => (pickedId = g.id)}>
+        {@const missing = !franchise.listOnly && g.sources.every((s) => s.onList)}
+        <button class="season" class:on={g.id === group?.id} class:missing onclick={() => (pickedId = g.id)}>
           <div class="thumb">{#if c}<img src={c} alt="" loading="lazy" />{/if}</div>
           <div class="sinfo">
             <div class="st">{g.title}</div>
             <div class="ss">
               {[formatLabel(g.media?.format) || (g.sources[0]?.kind === "movie" ? "Movie" : ""), g.media?.seasonYear].filter(Boolean).join(" · ")}
+              {#if missing}<span class="faint">&nbsp;· not downloaded</span>{/if}
             </div>
             {#if eps.length > 1}
               <div class="bar"><i style="width: {(w / eps.length) * 100}%"></i></div>
@@ -562,6 +570,9 @@
     border-radius: 5px;
     overflow: hidden;
     background: var(--surface-3);
+  }
+  .season.missing .thumb img {
+    filter: grayscale(0.85) brightness(0.55);
   }
   .thumb img {
     width: 100%;

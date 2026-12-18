@@ -14,6 +14,7 @@ use tauri::{Manager, WindowEvent};
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
                 player::quit_player(window.app_handle());
@@ -41,6 +42,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_library,
+            commands::mal_list,
+            commands::set_mal_user,
+            commands::open_mal,
             commands::get_settings,
             commands::save_settings,
             commands::fetch_metadata,

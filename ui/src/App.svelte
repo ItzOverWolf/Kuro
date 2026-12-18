@@ -4,7 +4,6 @@
     api,
     on,
     inTauri,
-    listAsFranchise,
     mediaTitle,
     type FetchProgress,
     type FranchiseView,
@@ -18,8 +17,9 @@
   import SettingsPage from "./lib/Settings.svelte";
   import SearchModal from "./lib/SearchModal.svelte";
   import Player from "./lib/Player.svelte";
+  import MalList from "./lib/MalList.svelte";
 
-  type View = { name: "library" } | { name: "detail"; key: string } | { name: "settings" };
+  type View = { name: "library" } | { name: "detail"; key: string } | { name: "mal" } | { name: "settings" };
   type Playing = { entryKey: string; path: string; dub: boolean };
 
   let lib = $state<LibraryView | null>(null);
@@ -40,9 +40,7 @@
     mainEl?.scrollTo(0, 0);
   });
 
-  const tiles = $derived<FranchiseView[]>(
-    lib ? [...lib.franchises, ...lib.list.map(listAsFranchise)] : []
-  );
+  const tiles = $derived<FranchiseView[]>(lib?.franchises ?? []);
   const current = $derived(
     view.name === "detail" ? tiles.find((t) => t.key === (view as { key: string }).key) ?? null : null
   );
@@ -148,8 +146,8 @@
     (async () => {
       settings = await api.settings();
       await reload();
-      // Anything never looked up (first run, new downloads) gets its info now.
-      if (lib?.franchises.some((f) => f.entries.some((e) => !e.matchChecked))) fetchInfo();
+      // Anything never looked up (first run, new downloads, list shows not grouped yet) gets its info now.
+      if (lib?.unlinkedList || lib?.franchises.some((f) => f.entries.some((e) => !e.matchChecked))) fetchInfo();
     })();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && view.name === "detail" && !adding && !playing) view = { name: "library" };
@@ -168,7 +166,8 @@
     <span class="word">KURO</span>
   </button>
   <nav>
-    <button class:on={view.name !== "settings"} onclick={() => (view = { name: "library" })}>Library</button>
+    <button class:on={view.name === "library" || view.name === "detail"} onclick={() => (view = { name: "library" })}>Library</button>
+    <button class:on={view.name === "mal"} onclick={() => (view = { name: "mal" })}>MyAnimeList</button>
     <button class:on={view.name === "settings"} onclick={() => (view = { name: "settings" })}>Settings</button>
   </nav>
 
@@ -205,6 +204,14 @@
       onChanged={reload}
       onAddFolder={addFolder}
       onRefetch={() => fetchInfo(true)}
+    />
+  {:else if view.name === "mal"}
+    <MalList
+      {lang}
+      {tiles}
+      onOpen={(key) => (view = { name: "detail", key })}
+      onUserChanged={async () => (settings = await api.settings())}
+      {notify}
     />
   {:else if view.name === "detail" && current}
     {#key current.key}

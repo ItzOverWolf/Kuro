@@ -17,7 +17,8 @@
 -- With kuro-embedded=yes mpv is drawing inside Kuro's window (--wid): it can't move or
 -- resize that window, so picture-in-picture is handed to Kuro with
 -- "script-message kuro-app pip", and fullscreen is done by Kuro watching mpv's
--- fullscreen property.
+-- fullscreen property. Kuro shows its own control bar under the video, so mpv's
+-- on-screen controller only appears in fullscreen, where that bar is hidden.
 
 local mp = require 'mp'
 local options = require 'mp.options'
@@ -157,6 +158,9 @@ end
 
 if opts.embedded then
     toggle_pip = function() mp.commandv('script-message', 'kuro-app', 'pip') end
+    mp.observe_property('fullscreen', 'bool', function(_, fs)
+        mp.commandv('script-message', 'osc-visibility', fs and 'auto' or 'never', 'no_osd')
+    end)
 end
 
 mp.add_key_binding('ctrl+p', 'kuro-pip', toggle_pip)

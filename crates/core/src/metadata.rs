@@ -3,12 +3,14 @@
 //! * Jikan (unofficial MyAnimeList API, no key): per-episode titles, with Kitsu as a fallback.
 
 use crate::db::Db;
+use crate::mal::{self, MalEntry};
 use crate::model::{Entry, Kind, Media};
 use crate::parse::{self, normalize};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -22,6 +24,12 @@ const USER_AGENT: &str = concat!("Kuro/", env!("CARGO_PKG_VERSION"), " (offline 
 const MEDIA_FIELDS: &str = "id idMal title { romaji english } synonyms format status episodes duration \
     seasonYear startDate { year month day } description(asHtml: false) genres averageScore \
     coverImage { extraLarge large color } bannerImage";
+
+/// AniList relations that stay inside one series: seasons, side stories, recaps and
+/// retellings. Spin-offs and cameo shorts count as separate shows.
+const SERIES_LINKS: &[&str] = &["SEQUEL", "PREQUEL", "PARENT", "SIDE_STORY", "SUMMARY", "ALTERNATIVE"];
+/// How many extra titles one linking pass may look up beyond the ones it was asked about.
+const SERIES_WALK_LIMIT: usize = 250;
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +47,7 @@ pub struct Metadata {
     anilist_next: AsyncMutex<Instant>,
     jikan_next: AsyncMutex<Instant>,
     jikan_down: AtomicBool,
+    mal_covers_busy: AtomicBool,
 }
 
 impl Metadata {
@@ -55,6 +64,7 @@ impl Metadata {
             anilist_next: AsyncMutex::new(Instant::now()),
             jikan_next: AsyncMutex::new(Instant::now()),
             jikan_down: AtomicBool::new(false),
+            mal_covers_busy: AtomicBool::new(false),
         })
     }
 
@@ -74,6 +84,59 @@ impl Metadata {
         let data = self.anilist(&q, json!({ "id": id })).await?;
         let raw: RawMedia = serde_json::from_value(data["Media"].clone())?;
         Ok(raw.into())
+    }
+
+    /// For each of `ids`, the AniList ids of the same series it links to directly.
+    async fn linked_titles(&self, ids: &[i64]) -> Result<HashMap<i64, Vec<i64>>> {
+        let q = "query ($ids: [Int]) { Page(perPage: 50) { media(id_in: $ids, type: ANIME) { id \
+                 relations { edges { relationType node { id type format } } } } } }";
+        let data = self.anilist(q, json!({ "ids": ids })).await?;
+        let mut out = HashMap::new();
+        for m in data["Page"]["media"].as_array().into_iter().flatten() {
+            let Some(id) = m["id"].as_i64() else { continue };
+            let linked = m["relations"]["edges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["relationType"].as_str().is_some_and(|t| SERIES_LINKS.contains(&t)))
+                .filter(|e| e["node"]["type"] == "ANIME" && e["node"]["format"] != "MUSIC")
+                .filter_map(|e| e["node"]["id"].as_i64())
+                .collect();
+            out.insert(id, linked);
+        }
+        Ok(out)
+    }
+
+    /// Learn which seasons, movies and specials belong together, so the library can show
+    /// one tile per series. Walks AniList's links outward from `ids` (skipping titles
+    /// already looked up), so two seasons on your list still join up when the season
+    /// between them isn't on it. Up to 50 titles per request.
+    pub async fn link_series(&self, db: &Mutex<Db>, ids: &[i64]) -> Result<()> {
+        let mut known = db.lock().expect("db lock").series_links()?;
+        let mut queue: VecDeque<i64> = ids.iter().copied().filter(|id| !known.contains_key(id)).collect();
+        let mut budget = queue.len() + SERIES_WALK_LIMIT;
+        while !queue.is_empty() && budget > 0 {
+            let mut batch = Vec::new();
+            while batch.len() < 50.min(budget) {
+                let Some(id) = queue.pop_front() else { break };
+                if !known.contains_key(&id) && !batch.contains(&id) {
+                    batch.push(id);
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            budget -= batch.len();
+            let found = self.linked_titles(&batch).await?;
+            let db = db.lock().expect("db lock");
+            for id in batch {
+                let linked = found.get(&id).cloned().unwrap_or_default();
+                db.save_series_links(id, &linked)?;
+                queue.extend(linked.iter().copied().filter(|l| !known.contains_key(l)));
+                known.insert(id, linked);
+            }
+        }
+        Ok(())
     }
 
     async fn anilist(&self, query: &str, variables: Value) -> Result<Value> {
@@ -225,6 +288,39 @@ impl Metadata {
         Ok(path.to_string_lossy().into_owned())
     }
 
+    // ---- MyAnimeList list ------------------------------------------------------
+
+    pub async fn mal_list(&self, username: &str) -> Result<Vec<MalEntry>> {
+        mal::fetch(&self.http, username).await
+    }
+
+    /// Where the cover of a MyAnimeList entry is kept.
+    pub fn mal_cover_path(&self, mal_id: i64) -> PathBuf {
+        self.images_dir.join(format!("mal-{mal_id}.jpg"))
+    }
+
+    /// Download the covers not saved yet, six at a time. Best effort: a cover that fails
+    /// is tried again after the next refresh.
+    pub async fn cache_mal_covers(&self, entries: &[MalEntry]) {
+        if self.mal_covers_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for e in entries {
+            let path = self.mal_cover_path(e.id);
+            let Some(url) = e.cover_url.clone().filter(|_| !path.exists()) else { continue };
+            while tasks.len() >= 6 {
+                tasks.join_next().await;
+            }
+            let http = self.http.clone();
+            tasks.spawn(async move {
+                let _ = save_url(&http, &url, &path).await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        self.mal_covers_busy.store(false, Ordering::SeqCst);
+    }
+
     // ---- workflows used by the app -------------------------------------------
 
     /// Look up every entry that has never been matched (or every auto-matched one when `force`).
@@ -292,6 +388,16 @@ impl Metadata {
                 }
             }
         }
+
+        // Shows on my list not linked to their series yet (added before this existed, or offline).
+        if !report.offline {
+            let list: Vec<i64> = db.lock().expect("db lock").list()?.iter().map(|r| r.anilist_id).collect();
+            match self.link_series(db, &list).await {
+                Ok(()) => {}
+                Err(e) if is_offline(&e) => report.offline = true,
+                Err(e) => report.errors.push(format!("Grouping seasons: {e:#}")),
+            }
+        }
         Ok(report)
     }
 
@@ -338,9 +444,13 @@ impl Metadata {
     pub async fn add_to_list(&self, db: &Mutex<Db>, anilist_id: i64) -> Result<Media> {
         let mut media = self.by_id(anilist_id).await?;
         self.cache_images(&mut media).await;
-        let db = db.lock().expect("db lock");
-        db.save_media(&media)?;
-        db.add_to_list(media.id)?;
+        {
+            let db = db.lock().expect("db lock");
+            db.save_media(&media)?;
+            db.add_to_list(media.id)?;
+        }
+        // Best effort: if this fails it shows as its own tile until the next info fetch.
+        let _ = self.link_series(db, &[media.id]).await;
         Ok(media)
     }
 
@@ -393,9 +503,20 @@ pub fn best_match<'a>(entry: &Entry, results: &'a [Media]) -> Option<&'a Media> 
         .map(|(_, m)| m)
 }
 
-fn is_offline(e: &anyhow::Error) -> bool {
+/// The request failed because we couldn't reach the server (no internet), not because
+/// it answered with an error.
+pub fn is_offline(e: &anyhow::Error) -> bool {
     e.downcast_ref::<reqwest::Error>()
         .is_some_and(|e| e.is_connect() || e.is_timeout())
+}
+
+/// Download to a temporary name first, so a cut-off download never looks finished.
+async fn save_url(http: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
+    let bytes = http.get(url).send().await?.error_for_status()?.bytes().await?;
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn header_num(resp: &reqwest::Response, name: &str) -> Option<i64> {

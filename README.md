@@ -26,10 +26,14 @@ cached locally, so the library and player work without internet.
   - Separate dub and sub folders of the same season: Kuro pairs them and the toggle switches
     between them.
 - **Player.** Episodes play inside Kuro's window. [mpv](https://mpv.io) draws the video, so
-  MKV, HEVC 10-bit and styled ASS subtitles play without trouble. A bar above the video has
-  Back, Sub/Dub, mini player and fullscreen buttons. Fullscreen and the mini player apply to
-  the whole Kuro window. To use a separate mpv window instead, turn off *Play inside Kuro* in
-  Settings. Shortcuts:
+  MKV, HEVC 10-bit and styled ASS subtitles play without trouble. The control bar under the
+  video has play/pause, a seek bar (with chapter marks), previous/next episode, back/forward
+  10 seconds, volume and mute, the time, **Skip intro**, Sub/Dub, and dropdowns for speed,
+  audio track and subtitles, plus mini player and fullscreen. *Skip intro* jumps to the end of
+  the file's Opening chapter (it lights up while the opening plays), or 85 seconds ahead when
+  the file has no chapters. Fullscreen and the mini player apply to the whole Kuro window; in
+  fullscreen, mpv's own controls appear when you move the mouse. To use a separate mpv window
+  instead, turn off *Play inside Kuro* in Settings. Shortcuts:
 
   | Keys | Action |
   |---|---|
@@ -43,7 +47,15 @@ cached locally, so the library and player work without internet.
   | `F` or double-click | Fullscreen |
   | `Q` | Stop and go back to the library |
 
-- **My list.** Track shows you haven't downloaded yet (*Add anime*). They show as dimmed tiles.
+- **My list.** Track shows you haven't downloaded yet (*Add anime*). They show as dimmed tiles,
+  one per series: AniList's links (sequel, side story, recap) put every season, movie and OVA of
+  a series on one tile, like a downloaded show. A list show that belongs to a series you've
+  downloaded joins that series' tile, marked *not downloaded*. Spin-offs stay separate.
+- **MyAnimeList tab.** Shows your MyAnimeList anime list (it has to be public) as a poster grid
+  with status filters, your scores and episode progress. Shows you have in Kuro are marked and
+  open in Kuro; the rest open on MyAnimeList. The list is downloaded each time you open the tab
+  and saved with its covers, so offline you see the last copy. A pop-up says which one you're
+  looking at.
 
 ## Stack
 
@@ -54,20 +66,22 @@ cached locally, so the library and player work without internet.
 | Core logic | `crates/core`: plain Rust, no UI code, unit-tested |
 | Storage | SQLite (`rusqlite`), plus cached images in the app data folder |
 | Metadata | [AniList GraphQL API](https://docs.anilist.co) and [Jikan](https://jikan.moe) (MyAnimeList). Neither needs an API key. |
+| MyAnimeList tab | The JSON behind your public list page (`myanimelist.net/animelist/<name>/load.json`): no login or API key. |
 | Playback | mpv, drawing into a native area of Kuro's window (`--wid`) and controlled over its JSON IPC pipe. `crates/core/player/kuro.lua` picks audio and subtitles and handles Sub/Dub and the mini player. |
 
 ```
-crates/core/        scanner, filename parser, SQLite, AniList/Jikan, mpv control
+crates/core/        scanner, filename parser, SQLite, AniList/Jikan, MyAnimeList list, mpv control
   examples/scan.rs  dev tool: see how a folder is read, without the UI
   player/kuro.lua   mpv script (audio/subtitle picking, Sub/Dub, picture-in-picture)
 src-tauri/          Tauri app: commands that connect the UI to the core
   src/player.rs     playback, fullscreen and mini player for the in-window player
   src/host.rs       the native window area mpv draws into
-ui/                 Svelte UI (library grid, details page, player bar, settings)
+ui/                 Svelte UI (library grid, details page, player, MyAnimeList tab, settings)
 ```
 
-The HTML UI can't draw over mpv's video, so the player bar sits above the video instead of
-on top of it. Keyboard focus stays in the UI, which passes keys on to mpv.
+The HTML UI can't draw over mpv's video, so the title bar sits above the video and the
+control bar below it, instead of on top. Their state comes from mpv's property changes over
+the IPC pipe. Keyboard focus stays in the UI, which passes keys on to mpv.
 
 ## Getting started (Windows)
 

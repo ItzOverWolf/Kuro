@@ -9,6 +9,7 @@
 
 pub mod db;
 pub mod library;
+pub mod mal;
 pub mod metadata;
 pub mod model;
 pub mod mpv;

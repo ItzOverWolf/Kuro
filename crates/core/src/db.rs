@@ -1,8 +1,10 @@
-//! SQLite storage: settings, watch progress, AniList matches, cached metadata and "my list".
+//! SQLite storage: settings, watch progress, AniList matches, cached metadata, "my list"
+//! and the last copy of your MyAnimeList list.
 //!
 //! Episodes and entries are keyed by their absolute path, so renaming or moving
 //! a folder loses its progress (a content hash would fix that later).
 
+use crate::mal::MalList;
 use crate::model::{Media, Settings};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -47,6 +49,16 @@ CREATE TABLE IF NOT EXISTS list (
     anilist_id  INTEGER PRIMARY KEY,
     status      TEXT NOT NULL DEFAULT 'planning',
     added_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS series_links (
+    anilist_id  INTEGER PRIMARY KEY,  -- looked up on AniList
+    linked      TEXT NOT NULL,        -- JSON array: AniList ids of the same series
+    checked_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mal_list (
+    username    TEXT PRIMARY KEY COLLATE NOCASE,
+    json        TEXT NOT NULL,
+    fetched_at  INTEGER NOT NULL
 );
 "#;
 
@@ -301,6 +313,46 @@ impl Db {
 
     pub fn remove_from_list(&self, anilist_id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM list WHERE anilist_id = ?1", params![anilist_id])?;
+        Ok(())
+    }
+
+    // ---- which seasons, movies and specials belong to one series ---------
+
+    /// Every title looked up so far → the titles AniList links it to.
+    pub fn series_links(&self) -> Result<HashMap<i64, Vec<i64>>> {
+        let mut stmt = self.conn.prepare("SELECT anilist_id, linked FROM series_links")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, json) = row?;
+            out.insert(id, serde_json::from_str(&json).unwrap_or_default());
+        }
+        Ok(out)
+    }
+
+    pub fn save_series_links(&self, anilist_id: i64, linked: &[i64]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO series_links (anilist_id, linked, checked_at) VALUES (?1, ?2, ?3)",
+            params![anilist_id, serde_json::to_string(linked)?, now()],
+        )?;
+        Ok(())
+    }
+
+    // ---- MyAnimeList: the last copy of your list, for offline use --------
+
+    pub fn mal_list(&self, username: &str) -> Result<Option<MalList>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT json FROM mal_list WHERE username = ?1", params![username], |r| r.get(0))
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub fn save_mal_list(&self, list: &MalList) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO mal_list (username, json, fetched_at) VALUES (?1, ?2, ?3)",
+            params![list.username, serde_json::to_string(list)?, list.fetched_at],
+        )?;
         Ok(())
     }
 }

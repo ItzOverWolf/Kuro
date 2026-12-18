@@ -65,6 +65,8 @@ pub struct Settings {
     pub embedded_player: bool,
     /// "english" or "romaji"
     pub title_language: String,
+    /// Shown in the MyAnimeList tab (the list must be public).
+    pub mal_username: Option<String>,
 }
 
 impl Default for Settings {
@@ -76,6 +78,7 @@ impl Default for Settings {
             fullscreen: true,
             embedded_player: true,
             title_language: "english".into(),
+            mal_username: None,
         }
     }
 }
