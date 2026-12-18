@@ -2,6 +2,7 @@
 
 use crate::player::{SavedWindow, Session};
 use kuro_core::library::{self, LibraryView};
+use kuro_core::links;
 use kuro_core::mal::{self, MalList};
 use kuro_core::metadata::{self, FetchReport, Metadata};
 use kuro_core::mpv;
@@ -160,11 +161,15 @@ pub async fn fetch_metadata(app: AppHandle, force: bool) -> CmdResult<FetchRepor
     }
     let _reset = Reset(&state.fetching);
 
-    let entries = library::all_entries(&state.scanned()?);
+    let scanned = state.scanned()?;
+    let franchises = {
+        let db = state.db.lock().map_err(err)?;
+        library::unlinked(&scanned, &db).map_err(err)?
+    };
     let emitter = app.clone();
     let report = state
         .meta
-        .fetch_missing(&state.db, &entries, force, move |done, total, entry, media| {
+        .fetch_missing(&state.db, &franchises, force, move |done, total, entry, media| {
             let _ = emitter.emit(
                 "metadata-progress",
                 FetchProgress {
@@ -185,13 +190,78 @@ pub async fn search_anime(state: State<'_, AppState>, query: String) -> CmdResul
     state.meta.search(&query).await.map_err(err)
 }
 
-/// Fix a match by hand. `None` means "this is not on AniList, stop guessing".
+/// Fix a match by hand. `None` means "this is not on AniList, stop guessing"; on a part
+/// of a folder (a season's Part 2, one OVA of several) it puts the files back with the
+/// rest of their folder, and on linked files it unlinks them.
 #[tauri::command]
 pub async fn set_match(state: State<'_, AppState>, entry_key: String, anilist_id: Option<i64>) -> CmdResult<()> {
-    match anilist_id {
-        Some(id) => state.meta.apply_match(&state.db, &entry_key, id).await.map(drop).map_err(err),
-        None => state.db.lock().map_err(err)?.set_match(&entry_key, None, true).map_err(err),
+    if let Some(id) = anilist_id {
+        return state.meta.apply_match(&state.db, &entry_key, id).await.map(drop).map_err(err);
     }
+    let db = state.db.lock().map_err(err)?;
+    match (kuro_core::split_part_key(&entry_key), kuro_core::split_link_key(&entry_key)) {
+        (Some((key, from)), _) => db.move_episode_matches(key, from, None),
+        (None, Some(from)) => db.move_links(from, None),
+        (None, None) => db.set_match(&entry_key, None, true),
+    }
+    .map_err(err)
+}
+
+// ---- linking folders and files by hand --------------------------------------
+
+/// What "Link folder" found, for the message the UI shows.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkReport {
+    episodes: usize,
+    extras: usize,
+    first: Option<f32>,
+    last: Option<f32>,
+}
+
+/// "Link folder…": the episodes in `path` (and sub-folders) are AniList entry
+/// `anilist_id`, numbered from their file names. Kept up to date as files arrive.
+#[tauri::command]
+pub async fn link_folder(state: State<'_, AppState>, anilist_id: i64, path: String) -> CmdResult<LinkReport> {
+    let dir = PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err("That folder doesn't exist anymore".into());
+    }
+    let media = state.meta.media(&state.db, anilist_id).await.map_err(err)?;
+    let found = links::detect(&kuro_core::scan::all_videos(&dir), Some(&media));
+    if found.episodes.is_empty() {
+        return Err(if found.extras.is_empty() {
+            "There are no videos in that folder".into()
+        } else {
+            "That folder only has extras (openings, endings, menus), no episodes".into()
+        });
+    }
+    state.db.lock().map_err(err)?.add_link(&path, anilist_id, None, true).map_err(err)?;
+    let numbers = found.episodes.iter().filter_map(|e| e.number);
+    Ok(LinkReport {
+        episodes: found.episodes.len(),
+        extras: found.extras.len(),
+        first: numbers.clone().reduce(f32::min),
+        last: numbers.reduce(f32::max),
+    })
+}
+
+/// "Link file…": `path` is episode `number` of AniList entry `anilist_id` (without a
+/// number, the one in its file name). Replaces the file linked to that episode before.
+#[tauri::command]
+pub async fn link_file(state: State<'_, AppState>, anilist_id: i64, path: String, number: Option<f32>) -> CmdResult<()> {
+    let file = PathBuf::from(&path);
+    if !file.is_file() || !kuro_core::is_video(&file) {
+        return Err("Pick a video file".into());
+    }
+    state.meta.media(&state.db, anilist_id).await.map_err(err)?;
+    state.db.lock().map_err(err)?.add_link(&path, anilist_id, number, false).map_err(err)
+}
+
+/// Undo "Link folder" or "Link file": the files go back to where the scan puts them.
+#[tauri::command]
+pub fn unlink(state: State<'_, AppState>, path: String) -> CmdResult<()> {
+    state.db.lock().map_err(err)?.remove_link(&path).map_err(err)
 }
 
 #[tauri::command]

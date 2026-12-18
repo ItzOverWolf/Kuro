@@ -86,7 +86,7 @@ async fn main() -> Result<()> {
         let meta = Metadata::new(images)?;
         println!("\nFetching metadata from AniList…");
         let report = meta
-            .fetch_missing(&db, &library::all_entries(&franchises), flag("--force"), |i, n, e, m| {
+            .fetch_missing(&db, &franchises, flag("--force"), |i, n, e, m| {
                 let found = m.map_or("no match".to_string(), |m| {
                     format!(
                         "{} [{} {}] id {}",

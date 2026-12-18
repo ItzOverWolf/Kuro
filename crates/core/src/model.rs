@@ -17,6 +17,29 @@ pub fn path_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Key of the part of entry `key` whose files belong to AniList entry `anilist_id`.
+/// `|` can't appear in a Windows path, so it never clashes with a folder's own key.
+pub fn part_key(key: &str, anilist_id: i64) -> String {
+    format!("{key}|{anilist_id}")
+}
+
+/// The folder's entry key and the AniList id of a [`part_key`].
+pub fn split_part_key(key: &str) -> Option<(&str, i64)> {
+    let (entry, id) = key.rsplit_once('|')?;
+    Some((entry, id.parse().ok()?))
+}
+
+/// Key of the entry holding the files linked to AniList entry `anilist_id` by hand, when
+/// no scanned folder is matched to it.
+pub fn link_key(anilist_id: i64) -> String {
+    format!("link:{anilist_id}")
+}
+
+/// The AniList id of a [`link_key`].
+pub fn split_link_key(key: &str) -> Option<i64> {
+    key.strip_prefix("link:")?.parse().ok()
+}
+
 /// Which audio a release carries, as far as its name tells us.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +58,17 @@ pub enum Kind {
     Series,
     Movie,
     Special,
+}
+
+impl Kind {
+    /// What an AniList format (`TV`, `MOVIE`, `OVA`…) is here.
+    pub fn from_format(format: Option<&str>) -> Self {
+        match format {
+            Some("MOVIE") => Kind::Movie,
+            Some("TV" | "TV_SHORT" | "ONA") | None => Kind::Series,
+            Some(_) => Kind::Special,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +144,9 @@ pub struct Entry {
     pub episodes: Vec<Episode>,
     /// Creditless OP/ED, menus, previews and other files that are not episodes.
     pub extras: Vec<Episode>,
+    /// Set on the part of a folder that belongs to another AniList entry than the rest
+    /// (a season AniList splits in two, one OVA in a folder of several): its AniList id.
+    pub media_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

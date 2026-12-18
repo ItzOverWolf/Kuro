@@ -140,6 +140,63 @@
   const cover = $derived(img(media?.coverPath, media?.coverUrl) ?? img(franchise.coverPath, franchise.coverUrl));
   const isMovie = $derived(media?.format === "MOVIE" || (source?.kind === "movie" && rows.length <= 1));
 
+  // ---- Link folder / Link file ----------------------------------------------
+  const mediaId = $derived(group?.media?.id ?? null);
+  /** Folders you linked to this season. */
+  const linkedFolders = $derived.by(() => {
+    const out = new Set<string>();
+    for (const s of group?.sources ?? [])
+      for (const e of [...s.episodes, ...s.extras]) if (e.link && e.link !== e.path) out.add(e.link);
+    return [...out];
+  });
+  const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, "");
+  const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+  /** Where the file and folder pickers open: next to this season's files, or in the show's folder. */
+  const startDir = $derived(source?.episodes[0] ? folderOf(source.episodes[0].path) : franchise.path || undefined);
+
+  async function linkFolder() {
+    if (mediaId == null || !group) return;
+    const title = group.title;
+    const path = await api.pickFolder(franchise.path || startDir);
+    if (!path) return;
+    try {
+      const r = await api.linkFolder(mediaId, path);
+      const range = r.episodes > 1 && r.first != null && r.last != null ? ` (${epLabel(r.first)}–${epLabel(r.last)})` : "";
+      notify(`Linked ${r.episodes} episode${r.episodes === 1 ? "" : "s"}${range} from “${baseName(path)}” to ${title}`);
+      onChanged();
+    } catch (e) {
+      notify(String(e), true);
+    }
+  }
+
+  async function linkFile(row: Row) {
+    if (mediaId == null || !group) return;
+    const title = group.title;
+    const path = await api.pickVideo(row.ep ? folderOf(row.ep.path) : startDir);
+    if (!path) return;
+    try {
+      await api.linkFile(mediaId, path, row.number);
+      notify(
+        isMovie || row.number == null
+          ? `Linked “${baseName(path)}” to ${title}`
+          : `Linked “${baseName(path)}” as episode ${epLabel(row.number)} of ${title}`
+      );
+      onChanged();
+    } catch (e) {
+      notify(String(e), true);
+    }
+  }
+
+  async function unlink(path: string) {
+    try {
+      await api.unlink(path);
+      notify(`Unlinked “${baseName(path)}”`);
+      onChanged();
+    } catch (e) {
+      notify(String(e), true);
+    }
+  }
+
   let descOpen = $state(false);
   let extrasOpen = $state(false);
   let fixing = $state(false);
@@ -188,6 +245,10 @@
     if (franchise.listOnly && groups.length <= 1) onBack();
     onChanged();
   }
+
+  // A chain link icon, in two strokes.
+  const LINK_A = "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7";
+  const LINK_B = "M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7";
 
   const facts = $derived(
     [
@@ -248,11 +309,20 @@
         {/if}
 
         {#if listGroup}
+          <button class="btn" title="Already downloaded somewhere? Pick the folder its episodes are in" onclick={linkFolder}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d={LINK_A} /><path d={LINK_B} /></svg>
+            Link folder…
+          </button>
           <button class="btn" onclick={removeFromList}>Remove from my list</button>
         {:else}
           {#if source}
             <button class="icon-btn" title="Show in Explorer" onclick={() => api.reveal(source!.path)}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+            </button>
+          {/if}
+          {#if mediaId != null}
+            <button class="icon-btn" title="Link folder… (pick the folder this season's episodes are in)" onclick={linkFolder}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d={LINK_A} /><path d={LINK_B} /></svg>
             </button>
           {/if}
           <button class="icon-btn" title="Fix match (wrong cover or info?)" onclick={() => (fixing = true)}>
@@ -284,6 +354,17 @@
           {/if}
         {/if}
       </div>
+      {#if linkedFolders.length}
+        <div class="linked muted">
+          {#each linkedFolders as f (f)}
+            <span title={f}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d={LINK_A} /><path d={LINK_B} /></svg>
+              Linked folder: {baseName(f)}
+              <button class="link" onclick={() => unlink(f)}>Unlink</button>
+            </span>
+          {/each}
+        </div>
+      {/if}
     </div>
   </div>
 
@@ -336,6 +417,27 @@
               {/if}
             </div>
             <div class="when faint">{timeAgo(p?.lastWatchedAt)}</div>
+            {#if mediaId != null}
+              {@const own = row.ep.link === row.ep.path}
+              <button
+                class="lnk"
+                class:on={!!row.ep.link}
+                title={own
+                  ? "You linked this file. Click to unlink it"
+                  : row.ep.link
+                    ? `From the linked folder “${baseName(row.ep.link)}”. Click to link a different file`
+                    : "Link a different file for this episode"}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if (own) unlink(row.ep!.path);
+                  else linkFile(row);
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d={LINK_A} /><path d={LINK_B} /></svg>
+              </button>
+            {:else}
+              <div></div>
+            {/if}
             <button
               class="check"
               class:on={p?.watched}
@@ -354,6 +456,13 @@
             <div class="body"><div class="et">Episode {epLabel(row.number)}</div></div>
             <div class="prog"></div>
             <div class="when faint">Not downloaded</div>
+            {#if mediaId != null}
+              <button class="lnk" title="Link the file for this episode" onclick={() => linkFile(row)}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d={LINK_A} /><path d={LINK_B} /></svg>
+              </button>
+            {:else}
+              <div></div>
+            {/if}
             <div class="check-space"></div>
           </div>
         {/if}
@@ -605,7 +714,7 @@
   }
   .ep {
     display: grid;
-    grid-template-columns: 52px 1fr 190px 120px 40px;
+    grid-template-columns: 52px 1fr 190px 120px 32px 40px;
     align-items: center;
     gap: 14px;
     min-height: 62px;
@@ -624,9 +733,55 @@
   .ep.ghost {
     cursor: default;
     opacity: 0.4;
+    transition: opacity 0.12s;
   }
   .ep.ghost:hover {
     background: none;
+    opacity: 0.85;
+  }
+  .lnk {
+    width: 30px;
+    height: 30px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    color: transparent;
+    transition: color 0.15s, background 0.15s;
+  }
+  .lnk svg {
+    width: 16px;
+    height: 16px;
+  }
+  .ep:hover .lnk,
+  .ep.ghost .lnk {
+    color: var(--text-faint);
+  }
+  .lnk.on {
+    color: var(--accent-strong);
+  }
+  .lnk:hover {
+    color: var(--text) !important;
+    background: var(--surface-3);
+  }
+  .linked {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin-top: 6px;
+    font-size: 12px;
+  }
+  .linked span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .linked svg {
+    width: 13px;
+    height: 13px;
+  }
+  .actions .btn svg {
+    width: 16px;
+    height: 16px;
   }
   .num {
     font-family: var(--font-display);

@@ -57,7 +57,11 @@ pub async fn play(app: AppHandle, entry_key: String, path: String, dub: bool, bo
         "mpv was not found. Install it (winget install shinchiro.mpv) or set its location in Settings.",
     )?;
 
-    let franchises = state.scanned()?;
+    let scanned = state.scanned()?;
+    let franchises = {
+        let db = state.db.lock().map_err(err)?;
+        library::arrange(&scanned, &db).map_err(err)?.franchises
+    };
     let season: Vec<PathBuf> = library::find_entry(&franchises, &entry_key)
         .map(|e| e.episodes.iter().map(|x| x.path.clone()).collect())
         .unwrap_or_default();

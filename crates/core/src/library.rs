@@ -1,8 +1,10 @@
 //! Joins what is on disk ([`scan`](crate::scan)) with what is in the database
 //! (progress, metadata, my list) into the view model the UI renders.
 
-use crate::db::{Db, Progress};
+use crate::db::{Db, EpisodeMatch, Progress};
+use crate::links::{self, LINKED};
 use crate::model::*;
+use crate::parse::normalize;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -68,6 +70,8 @@ pub struct EpisodeView {
     pub path: String,
     pub file_name: String,
     pub progress: Option<Progress>,
+    /// The folder or file you linked that brought this file in ("Link folder" / "Link file").
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,7 +90,92 @@ pub struct ContinueItem {
     pub resume: bool,
 }
 
-pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
+/// Moves files that belong to another AniList entry than the rest of their folder into
+/// entries of their own (see [`part_key`]), numbered as AniList numbers them.
+pub fn resolve(franchises: &[Franchise], placed: &HashMap<String, EpisodeMatch>) -> Vec<Franchise> {
+    if placed.is_empty() {
+        return franchises.to_vec();
+    }
+    franchises
+        .iter()
+        .map(|f| {
+            let mut entries = Vec::with_capacity(f.entries.len());
+            for e in &f.entries {
+                let mut rest = Entry { episodes: Vec::new(), ..e.clone() };
+                let mut parts: Vec<Entry> = Vec::new();
+                for ep in &e.episodes {
+                    let Some(m) = placed.get(&path_key(&ep.path)).filter(|m| m.entry_key == e.key) else {
+                        rest.episodes.push(ep.clone());
+                        continue;
+                    };
+                    let i = match parts.iter().position(|p| p.media_id == Some(m.anilist_id)) {
+                        Some(i) => i,
+                        None => {
+                            parts.push(Entry {
+                                key: part_key(&e.key, m.anilist_id),
+                                media_id: Some(m.anilist_id),
+                                episodes: Vec::new(),
+                                extras: Vec::new(),
+                                ..e.clone()
+                            });
+                            parts.len() - 1
+                        }
+                    };
+                    parts[i].episodes.push(Episode { number: m.number.or(ep.number), ..ep.clone() });
+                }
+                if rest.episodes.is_empty() {
+                    // Every file moved: the folder's extras go with its first part.
+                    if let Some(first) = parts.first_mut() {
+                        first.extras = std::mem::take(&mut rest.extras);
+                    }
+                } else {
+                    entries.push(rest);
+                }
+                for p in &mut parts {
+                    p.episodes.sort_by(|a, b| a.number.unwrap_or(f32::MAX).total_cmp(&b.number.unwrap_or(f32::MAX)));
+                }
+                entries.extend(parts);
+            }
+            Franchise { entries, ..f.clone() }
+        })
+        .collect()
+}
+
+/// What the scan found with your fixes applied: files moved to the AniList entry they
+/// belong to ([`resolve`]), and the folders and files you linked by hand ([`links`]).
+pub struct Arranged {
+    pub franchises: Vec<Franchise>,
+    /// Linked file → the folder or file you linked that brought it in.
+    pub linked: HashMap<String, String>,
+}
+
+pub fn arrange(scanned: &[Franchise], db: &Db) -> Result<Arranged> {
+    let media = db.media_all()?;
+    let found = links::gather(&db.links()?, &media);
+    let linked = found
+        .iter()
+        .flat_map(|l| l.episodes.iter().chain(&l.extras).map(|e| (path_key(&e.path), l.link.clone())))
+        .collect();
+    let franchises = resolve(&links::strip(scanned, &found), &db.episode_matches()?);
+    let franchises = links::attach(franchises, found, &db.matches()?, &media);
+    Ok(Arranged { franchises, linked })
+}
+
+/// The scan without the files you linked elsewhere: what info is looked up for.
+pub fn unlinked(scanned: &[Franchise], db: &Db) -> Result<Vec<Franchise>> {
+    let found = links::gather(&db.links()?, &db.media_all()?);
+    Ok(links::strip(scanned, &found))
+}
+
+/// A title in the language picked in Settings, like the UI's `mediaTitle`.
+fn title_in(m: &Media, lang: &str) -> String {
+    let t = if lang == "romaji" { m.title_romaji.as_deref() } else { m.title_english.as_deref() };
+    t.filter(|t| !t.is_empty()).unwrap_or(&m.title).to_string()
+}
+
+pub fn build(scanned: &[Franchise], db: &Db) -> Result<LibraryView> {
+    let Arranged { franchises, linked } = arrange(scanned, db)?;
+    let lang = db.settings()?.title_language;
     let progress = db.progress_all()?;
     let matches = db.matches()?;
     let media = db.media_all()?;
@@ -95,14 +184,20 @@ pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
 
     let mut tiles: Vec<Tile> = Vec::with_capacity(franchises.len());
     let mut on_disk: HashSet<i64> = HashSet::new();
+    // Linked seasons that no scanned season took in; they join their series' tile below.
+    let mut linked_only: Vec<EntryView> = Vec::new();
 
-    for f in franchises {
+    for f in &franchises {
         let entries: Vec<EntryView> = f
             .entries
             .iter()
             .map(|e| {
                 let m = matches.get(&e.key);
-                let media = m.and_then(|m| m.anilist_id).and_then(|id| media.get(&id)).cloned();
+                let media = e
+                    .media_id
+                    .or_else(|| m.and_then(|m| m.anilist_id))
+                    .and_then(|id| media.get(&id))
+                    .cloned();
                 if let Some(m) = &media {
                     on_disk.insert(m.id);
                 }
@@ -122,6 +217,7 @@ pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default(),
                         progress: progress.get(&key).cloned(),
+                        link: linked.get(&key).cloned(),
                         path: key,
                     }
                 };
@@ -144,7 +240,7 @@ pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
                     audio: e.audio,
                     path: path_key(&e.path),
                     media,
-                    match_checked: m.is_some(),
+                    match_checked: m.is_some() || e.media_id.is_some(),
                     match_locked: m.is_some_and(|m| m.locked),
                     episodes,
                     extras,
@@ -154,6 +250,10 @@ pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
                 }
             })
             .collect();
+        if f.key == LINKED {
+            linked_only = entries;
+            continue;
+        }
         tiles.push(Tile {
             key: f.key.clone(),
             title: f.title.clone(),
@@ -170,6 +270,23 @@ pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
         for m in t.entries.iter().filter_map(|e| e.media.as_ref()) {
             tile_of.entry(series.root(m.id)).or_insert(i);
         }
+    }
+
+    // Linked seasons join their series' tile too, or get one of their own.
+    for e in linked_only {
+        let Some(m) = e.media.clone() else { continue };
+        let root = series.root(m.id);
+        let i = *tile_of.entry(root).or_insert_with(|| {
+            tiles.push(Tile {
+                key: link_key(root),
+                title: title_in(&m, &lang),
+                path: e.path.clone(),
+                entries: Vec::new(),
+                list_only: false,
+            });
+            tiles.len() - 1
+        });
+        tiles[i].entries.push(e);
     }
 
     // Shows on my list that aren't downloaded join that tile, or share one per series.
@@ -193,10 +310,10 @@ pub fn build(franchises: &[Franchise], db: &Db) -> Result<LibraryView> {
             });
             tiles.len() - 1
         });
-        tiles[i].entries.push(list_entry(m));
+        tiles[i].entries.push(list_entry(m, &lang));
     }
 
-    let views: Vec<FranchiseView> = tiles.into_iter().map(franchise_view).collect();
+    let views: Vec<FranchiseView> = tiles.into_iter().map(|t| franchise_view(t, &lang)).collect();
 
     let mut continue_watching: Vec<ContinueItem> = views.iter().filter_map(next_up).collect();
     continue_watching.sort_by_key(|c| std::cmp::Reverse(c.last_watched_at));
@@ -218,7 +335,7 @@ struct Tile {
     list_only: bool,
 }
 
-fn franchise_view(t: Tile) -> FranchiseView {
+fn franchise_view(t: Tile, lang: &str) -> FranchiseView {
     let mut entries = t.entries;
     // Series first, then movies, then specials; each in release order.
     // AniList's format wins over our guess from the folder name (an "OVA" folder of
@@ -243,11 +360,18 @@ fn franchise_view(t: Tile) -> FranchiseView {
 
     let with_cover = entries.iter().find_map(|e| e.media.as_ref().filter(|m| m.cover_url.is_some()));
     let with_banner = entries.iter().find_map(|e| e.media.as_ref().filter(|m| m.banner_url.is_some()));
-    // A tile of list shows is named after its first season.
+    // A tile of list shows is named after its first season. A folder named after the show
+    // ("Shingeki no Kyojin") shows the show's title in the language picked in Settings
+    // ("Attack on Titan"); other folder names ("Rascal Does Not Dream Series") stay.
     let title = if t.list_only {
         entries.first().map(|e| e.title.clone()).unwrap_or_default()
     } else {
-        t.title
+        let folder = normalize(&t.title);
+        entries
+            .iter()
+            .filter_map(|e| e.media.as_ref())
+            .find(|m| m.all_titles().any(|x| normalize(x) == folder))
+            .map_or(t.title, |m| title_in(m, lang))
     };
 
     FranchiseView {
@@ -269,15 +393,11 @@ fn franchise_view(t: Tile) -> FranchiseView {
 }
 
 /// A show on my list, shown as an entry with no episodes.
-fn list_entry(m: &Media) -> EntryView {
+fn list_entry(m: &Media, lang: &str) -> EntryView {
     EntryView {
         key: format!("list:{}", m.id),
-        title: m.title.clone(),
-        kind: match m.format.as_deref() {
-            Some("MOVIE") => Kind::Movie,
-            Some("TV" | "TV_SHORT" | "ONA") | None => Kind::Series,
-            Some(_) => Kind::Special,
-        },
+        title: title_in(m, lang),
+        kind: Kind::from_format(m.format.as_deref()),
         season: None,
         audio: Audio::Unknown,
         path: String::new(),
@@ -394,10 +514,6 @@ pub fn find_entry<'a>(franchises: &'a [Franchise], key: &str) -> Option<&'a Entr
     franchises.iter().flat_map(|f| f.entries.iter()).find(|e| e.key == key)
 }
 
-/// Every entry, for bulk metadata fetching.
-pub fn all_entries(franchises: &[Franchise]) -> Vec<Entry> {
-    franchises.iter().flat_map(|f| f.entries.iter().cloned()).collect()
-}
 
 #[cfg(test)]
 mod tests {
@@ -450,6 +566,7 @@ mod tests {
                 path: PathBuf::from("D:/Anime/Rascal/S1"),
                 episodes: vec![Episode { number: Some(1.0), title: None, path: PathBuf::from("D:/Anime/Rascal/S1/01.mkv") }],
                 extras: vec![],
+                media_id: None,
             }],
         };
 

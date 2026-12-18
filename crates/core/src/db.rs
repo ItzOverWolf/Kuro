@@ -60,6 +60,20 @@ CREATE TABLE IF NOT EXISTS mal_list (
     json        TEXT NOT NULL,
     fetched_at  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS episode_matches (
+    path        TEXT PRIMARY KEY,    -- a file that belongs to another AniList entry than its folder
+    entry_key   TEXT NOT NULL,       -- the folder (entry) it was scanned into
+    anilist_id  INTEGER NOT NULL,    -- the AniList entry it belongs to
+    number      REAL,                -- its episode number there
+    locked      INTEGER NOT NULL DEFAULT 0  -- picked by hand
+);
+CREATE TABLE IF NOT EXISTS links (
+    path        TEXT PRIMARY KEY,    -- a folder or video file you linked by hand
+    anilist_id  INTEGER NOT NULL,    -- the season, movie or special it is
+    number      REAL,                -- a file's episode number (a folder's are read from the file names)
+    is_folder   INTEGER NOT NULL DEFAULT 0,
+    added_at    INTEGER NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -75,6 +89,25 @@ pub struct Progress {
 pub struct Match {
     pub anilist_id: Option<i64>,
     pub locked: bool,
+}
+
+/// A file filed under another AniList entry than the rest of its folder: the second
+/// part of a season AniList splits in two, or one OVA in a folder of several.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeMatch {
+    pub entry_key: String,
+    pub anilist_id: i64,
+    pub number: Option<f32>,
+    pub locked: bool,
+}
+
+/// A folder or file you linked to an AniList entry with "Link folder" / "Link file".
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkRow {
+    pub path: String,
+    pub anilist_id: i64,
+    pub number: Option<f32>,
+    pub folder: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -313,6 +346,118 @@ impl Db {
 
     pub fn remove_from_list(&self, anilist_id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM list WHERE anilist_id = ?1", params![anilist_id])?;
+        Ok(())
+    }
+
+    // ---- files of one folder that belong to other AniList entries ---------
+
+    /// Path → where that file belongs.
+    pub fn episode_matches(&self) -> Result<HashMap<String, EpisodeMatch>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, entry_key, anilist_id, number, locked FROM episode_matches")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                EpisodeMatch {
+                    entry_key: r.get(1)?,
+                    anilist_id: r.get(2)?,
+                    number: r.get::<_, Option<f64>>(3)?.map(|n| n as f32),
+                    locked: r.get::<_, i64>(4)? != 0,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Replace where the files of an entry belong (`files`: path, AniList id, number).
+    pub fn set_episode_matches(&self, entry_key: &str, files: &[(String, i64, Option<f32>)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM episode_matches WHERE entry_key = ?1", params![entry_key])?;
+        for (path, id, number) in files {
+            tx.execute(
+                "INSERT OR REPLACE INTO episode_matches (path, entry_key, anilist_id, number, locked)
+                 VALUES (?1, ?2, ?3, ?4, 0)",
+                params![path, entry_key, id, number.map(f64::from)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether you moved any of this entry's files by hand (then it is left alone).
+    pub fn has_locked_episode_matches(&self, entry_key: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM episode_matches WHERE entry_key = ?1 AND locked = 1)",
+            params![entry_key],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// "Fix match" on a part: its files now belong to `to`, or (`None`) back to their folder.
+    pub fn move_episode_matches(&self, entry_key: &str, from: i64, to: Option<i64>) -> Result<()> {
+        match to {
+            Some(to) => self.conn.execute(
+                "UPDATE episode_matches SET anilist_id = ?3, locked = 1 WHERE entry_key = ?1 AND anilist_id = ?2",
+                params![entry_key, from, to],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM episode_matches WHERE entry_key = ?1 AND anilist_id = ?2",
+                params![entry_key, from],
+            )?,
+        };
+        Ok(())
+    }
+
+    // ---- folders and files linked by hand --------------------------------
+
+    /// Oldest first, so a later link wins where two cover the same file.
+    pub fn links(&self) -> Result<Vec<LinkRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, anilist_id, number, is_folder FROM links ORDER BY added_at, rowid")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LinkRow {
+                path: r.get(0)?,
+                anilist_id: r.get(1)?,
+                number: r.get::<_, Option<f64>>(2)?.map(|n| n as f32),
+                folder: r.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Link a folder (all its episodes) or one file (episode `number`) to an AniList entry.
+    /// A file replaces the file linked to the same episode before.
+    pub fn add_link(&self, path: &str, anilist_id: i64, number: Option<f32>, folder: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !folder {
+            if let Some(n) = number {
+                tx.execute(
+                    "DELETE FROM links WHERE anilist_id = ?1 AND number = ?2 AND is_folder = 0",
+                    params![anilist_id, f64::from(n)],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO links (path, anilist_id, number, is_folder, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![path, anilist_id, number.map(f64::from), folder as i64, now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_link(&self, path: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM links WHERE path = ?1", params![path])?;
+        Ok(())
+    }
+
+    /// "Fix match" on linked files: they belong to `to` now, or (`None`) are unlinked.
+    pub fn move_links(&self, from: i64, to: Option<i64>) -> Result<()> {
+        match to {
+            Some(to) => self.conn.execute("UPDATE links SET anilist_id = ?2 WHERE anilist_id = ?1", params![from, to])?,
+            None => self.conn.execute("DELETE FROM links WHERE anilist_id = ?1", params![from])?,
+        };
         Ok(())
     }
 

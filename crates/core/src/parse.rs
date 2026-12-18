@@ -48,6 +48,10 @@ regex!(
     r"(?i)\b(?:bd|bdrip|blu-?ray|web|web-?dl|webrip|hevc|avc|x26[45]|h\.?26[45]|10-?bit|8-?bit|hi10p?|aac|ac3|e?ac-?3|flac|opus|dts|ddp?|batch|complete|uncensored|remux|hdr|eng)\b"
 );
 regex!(SXXEXX, r"(?i)\bS(\d{1,2})\s?E(\d{1,4}(?:\.\d)?)(?:v\d+)?\b");
+// `S04P03`: a special filed under season 4 (not one of its episodes).
+regex!(SEASON_SPECIAL, r"(?i)\bS(\d{1,2})\s?P(\d{1,3})\b");
+// `OADE01`, `OVA 2`, `SP03`: numbered specials.
+regex!(SPECIAL_EP, r"(?i)\b(?:OAD|OVA|ONA|SP)\s?E?(\d{1,3})(?:v\d+)?\b");
 regex!(EXTRA_NC, r"(?i)\bNC\s?(?:OP|ED)\s*\d*\b");
 regex!(
     EXTRA_DASH,
@@ -81,6 +85,18 @@ regex!(
     r"(?i)^(?:season\s*\d+|s\d+|\d+(?:st|nd|rd|th)\s+season|specials?|extras?|movies?|ovas?|oads?|bonus|featurettes?)?$"
 );
 regex!(SPACES, r"\s+");
+// "Season 1" / "1st Season": AniList names a first season after the show alone.
+regex!(SEASON_ONE, r"(?i)\b(?:season\s*0?1|1st\s+season|first\s+season|S0?1)\b");
+regex!(
+    PART,
+    r"(?i)\bpart\s*(\d{1,2}|ii|iii|iv)\b|\b(\d)(?:st|nd|rd|th)\s+(?:part|cour)\b|\bcour\s*(\d)\b"
+);
+
+/// Words that say nothing about which season or special a title is.
+const FILLER: &[&str] = &[
+    "the", "and", "of", "no", "to", "wa", "ga", "vs", "season", "movie", "film", "part", "special",
+    "specials", "ova", "oad", "ona", "gekijouban", "high", "school",
+];
 
 fn is_release_tag(content: &str) -> bool {
     let c = content.trim();
@@ -185,6 +201,18 @@ pub fn parse_name(name: &str, is_file: bool) -> Parsed {
         p.episode = c[2].parse().ok();
         p.episode_title = clean_episode_title(&s[m.end()..]);
         s.truncate(m.start());
+    } else if let Some(c) = SEASON_SPECIAL.captures(&s) {
+        let m = c.get(0).expect("match");
+        p.season = c[1].parse().ok();
+        p.kind = Some(Kind::Special);
+        p.episode_title = clean_episode_title(&s[m.end()..]);
+        s.truncate(m.start());
+    } else if let Some(c) = SPECIAL_EP.captures(&s) {
+        let m = c.get(0).expect("match");
+        p.kind = Some(Kind::Special);
+        p.episode = c[1].parse().ok();
+        p.episode_title = clean_episode_title(&s[m.end()..]);
+        s.truncate(m.start());
     } else if let Some(m) = EXTRA_NC
         .find(&s)
         .or_else(|| EXTRA_DASH.find(&s))
@@ -206,7 +234,8 @@ pub fn parse_name(name: &str, is_file: bool) -> Parsed {
     }
 
     // 3. Movies and specials.
-    if MOVIE.is_match(&s) {
+    if p.kind.is_some() {
+    } else if MOVIE.is_match(&s) {
         p.kind = Some(Kind::Movie);
     } else if SPECIAL.is_match(&s) {
         p.kind = Some(Kind::Special);
@@ -222,26 +251,7 @@ pub fn parse_name(name: &str, is_file: bool) -> Parsed {
 
     // 5. Season number from the title itself.
     if p.season.is_none() {
-        p.season = SEASON_ORDINAL
-            .captures(&s)
-            .or_else(|| SEASON_WORD.captures(&s))
-            .or_else(|| SEASON_SUFFIX.captures(&s))
-            .and_then(|c| c[1].parse().ok())
-            .or_else(|| {
-                SEASON_SPELLED.captures(&s).map(|c| {
-                    match c[1].to_ascii_lowercase().as_str() {
-                        "first" => 1,
-                        "second" => 2,
-                        "third" => 3,
-                        "fourth" => 4,
-                        "fifth" => 5,
-                        "sixth" => 6,
-                        "seventh" => 7,
-                        _ => 8,
-                    }
-                })
-            })
-            .or(tag_season);
+        p.season = season_in(&s).or(tag_season);
     }
 
     p.audio = if dual {
@@ -259,6 +269,70 @@ pub fn parse_name(name: &str, is_file: bool) -> Parsed {
         p.title = clean(&name);
     }
     p
+}
+
+/// The season a title names: `Season 2`, `2nd Season`, `Second Season`, `Show S2`.
+pub fn season_in(title: &str) -> Option<u32> {
+    SEASON_ORDINAL
+        .captures(title)
+        .or_else(|| SEASON_WORD.captures(title))
+        .or_else(|| SEASON_SUFFIX.captures(title))
+        .and_then(|c| c[1].parse().ok())
+        .or_else(|| {
+            SEASON_SPELLED.captures(title).map(|c| match c[1].to_ascii_lowercase().as_str() {
+                "first" => 1,
+                "second" => 2,
+                "third" => 3,
+                "fourth" => 4,
+                "fifth" => 5,
+                "sixth" => 6,
+                "seventh" => 7,
+                _ => 8,
+            })
+        })
+}
+
+/// The part (cour) a title names: `Part 2`, `2nd Part`, `Cour 2`.
+pub fn part_in(title: &str) -> Option<u32> {
+    let c = PART.captures(title)?;
+    let n = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3))?.as_str().to_ascii_lowercase();
+    match n.as_str() {
+        "ii" => Some(2),
+        "iii" => Some(3),
+        "iv" => Some(4),
+        _ => n.parse().ok(),
+    }
+}
+
+/// Whether two titles share a meaningful word, so one can stand without the other's name
+/// ("Haikyu!! 2nd Season" next to "Haikyuu!!" does; "The Final Season" next to
+/// "Shingeki no Kyojin" doesn't).
+pub fn shares_word(a: &str, b: &str) -> bool {
+    let meaningful = |t: &str| -> Vec<String> {
+        words(t)
+            .into_iter()
+            .filter(|w| w.chars().count() >= 3 && !FILLER.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()))
+            .collect()
+    };
+    let (a, b) = (meaningful(a), meaningful(b));
+    a.iter().any(|x| {
+        b.iter().any(|y| {
+            let short = x.chars().count().min(y.chars().count());
+            x == y || (short >= 4 && (x.starts_with(y.as_str()) || y.starts_with(x.as_str())))
+        })
+    })
+}
+
+/// Words for telling specials apart by name: no filler, numbers kept ("Special 1").
+pub fn special_words(title: &str) -> Vec<String> {
+    const MORE: &[&str] = &["a", "an", "in", "on", "s", "t", "episode", "ep", "sp", "e"];
+    let mut out: Vec<String> = words(title)
+        .into_iter()
+        .filter(|w| !FILLER.contains(&w.as_str()) && !MORE.contains(&w.as_str()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Folder names like `Season 2` or `Specials` that only make sense next to the show title.
@@ -292,10 +366,6 @@ pub fn query_variants(title: &str) -> Vec<String> {
 /// Words that tell one entry of a franchise from another (not the franchise name itself,
 /// not filler). A fallback search result must contain at least one of them.
 pub fn distinctive_words(title: &str) -> Vec<String> {
-    const FILLER: &[&str] = &[
-        "the", "and", "of", "no", "to", "wa", "ga", "vs", "season", "movie", "film", "part", "special",
-        "specials", "ova", "oad", "ona", "gekijouban", "high", "school",
-    ];
     WORDS
         .find_iter(&title.to_lowercase())
         .map(|m| m.as_str().to_string())
@@ -311,11 +381,20 @@ pub fn words(title: &str) -> Vec<String> {
 
 /// The query we send to AniList for an entry title.
 pub fn search_title(title: &str, kind: Kind) -> String {
-    let t = if kind == Kind::Special {
+    let mut t = if kind == Kind::Special {
         SPECIAL.replace_all(title, " ").into_owned()
     } else {
         title.to_string()
     };
+    // AniList names a first season after the show alone: "Show Season 1" finds nothing.
+    t = SEASON_ONE.replace_all(&t, " ").into_owned();
+    // "The Final Season - Season 4": the name already says which season it is.
+    if let Some(m) = SEASON_WORD.find(&t) {
+        let rest = format!("{} {}", &t[..m.start()], &t[m.end()..]);
+        if rest.to_lowercase().contains("season") {
+            t = rest;
+        }
+    }
     clean(&t.replace(" - ", " "))
 }
 
@@ -474,5 +553,45 @@ mod tests {
         assert_eq!(e.audio, Audio::Dub);
         assert_eq!(e.episode, None);
         assert_eq!(e.title, "Rascal Does Not Dream of a Dreaming Girl");
+    }
+
+    #[test]
+    fn numbered_specials() {
+        let p = parse_name("Shingeki no Kyojin - OADE04 - No Regrets Part 1", true);
+        assert_eq!((p.title.as_str(), p.episode, p.kind), ("Shingeki no Kyojin", Some(4.0), Some(Kind::Special)));
+        assert_eq!(p.episode_title.as_deref(), Some("No Regrets Part 1"));
+
+        let p = parse_name("The Final Season - S04P03 - THE FINAL CHAPTERS - Special 1", true);
+        assert_eq!((p.title.as_str(), p.episode, p.season), ("The Final Season", None, Some(4)));
+        assert_eq!(p.kind, Some(Kind::Special));
+        assert_eq!(p.episode_title.as_deref(), Some("THE FINAL CHAPTERS - Special 1"));
+
+        // Unchanged: an OVA without a number, and a regular special episode.
+        let p = parse_name("Haikyuu!! OAD - Lev Appears!", true);
+        assert_eq!((p.episode, p.kind), (None, Some(Kind::Special)));
+        let p = parse_name("Charlotte (2015) - S00E02 - The Strong Ones", true);
+        assert_eq!((p.season, p.episode), (Some(0), Some(2.0)));
+    }
+
+    #[test]
+    fn seasons_and_parts_in_titles() {
+        assert_eq!(season_in("Shingeki no Kyojin Season 3 Part 2"), Some(3));
+        assert_eq!(part_in("Shingeki no Kyojin Season 3 Part 2"), Some(2));
+        assert_eq!(season_in("Haikyuu!! Second Season"), Some(2));
+        assert_eq!(season_in("Attack on Titan Final Season"), None);
+        assert_eq!(part_in("Attack on Titan Season 3"), None);
+        assert_eq!(part_in("Sword Art Online: Alicization 2nd Cour"), Some(2));
+
+        assert_eq!(search_title("Shingeki no Kyojin Season 1", Kind::Series), "Shingeki no Kyojin");
+        assert_eq!(search_title("Shingeki no Kyojin Season 2", Kind::Series), "Shingeki no Kyojin Season 2");
+        assert_eq!(
+            search_title("Shingeki no Kyojin The Final Season - Season 4", Kind::Series),
+            "Shingeki no Kyojin The Final Season"
+        );
+
+        assert!(shares_word("Haikyu!! 2nd Season", "Haikyuu!!"));
+        assert!(shares_word("Rascal Does Not Dream of Bunny Girl Senpai", "Rascal Does Not Dream Series"));
+        assert!(!shares_word("The Final Season - Season 4", "Shingeki no Kyojin"));
+        assert_eq!(special_words("THE FINAL CHAPTERS - Special 1"), vec!["1", "chapters", "final"]);
     }
 }

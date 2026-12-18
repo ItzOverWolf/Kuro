@@ -4,7 +4,8 @@
 //! * In a *library* folder, every sub-folder or loose video is one franchise (one tile).
 //! * Inside a franchise, any folder holding numbered videos becomes one entry
 //!   (split per season if it mixes `S01E..` and `S02E..`).
-//! * Videos without an episode number become their own entry (movies, OVAs, OADs).
+//! * Videos without an episode number become their own entry (movies, OVAs, OADs), also
+//!   next to numbered episodes when their name says special or movie (`S04P03 - Special 1`).
 //! * Creditless OP/ED, menus and previews are kept as extras, not episodes.
 //! * Audio (sub/dub/dual) is taken from file names first, then the folder, then the parent.
 
@@ -37,7 +38,7 @@ pub fn scan(folders: &[LibraryFolder]) -> Vec<Franchise> {
 pub fn scan_franchise(path: &Path) -> Option<Franchise> {
     if path.is_file() {
         let parsed = parse::parse_name(&stem(path), true);
-        let entry = single_file_entry(path, &parsed, Audio::Unknown, None);
+        let entry = single_file_entry(path, &parsed, Audio::Unknown, None, None);
         return Some(Franchise {
             key: path_key(path),
             title: entry.title.clone(),
@@ -78,6 +79,12 @@ fn collect(dir: &Path, ctx: &Context, depth: usize, out: &mut Vec<Entry>) {
     let folder_audio = if folder.audio != Audio::Unknown { folder.audio } else { ctx.audio };
 
     let mut folder_title = folder.title.clone();
+    // A season folder named on its own ("The Final Season") is searched with the show's
+    // name in front, or AniList finds some other show's final season.
+    let show_name = (depth > 0
+        && !parse::is_generic_folder(&folder_title)
+        && !parse::shares_word(&folder_title, &ctx.franchise_title))
+    .then_some(ctx.franchise_title.as_str());
     if depth == 0 || parse::is_generic_folder(&folder_title) {
         folder_title = if depth == 0 || folder_title.is_empty() {
             ctx.franchise_title.clone()
@@ -100,7 +107,7 @@ fn collect(dir: &Path, ctx: &Context, depth: usize, out: &mut Vec<Entry>) {
     if numbered.is_empty() {
         // Movies / OVAs / OADs: every video is its own entry. Extras stay extras.
         for (path, p) in parsed.iter().filter(|(_, p)| !p.extra) {
-            out.push(single_file_entry(path, p, folder_audio, folder.kind));
+            out.push(single_file_entry(path, p, folder_audio, folder.kind, Some(&ctx.franchise_title)));
         }
     } else {
         // Group numbered files by season (most folders hold exactly one).
@@ -111,9 +118,13 @@ fn collect(dir: &Path, ctx: &Context, depth: usize, out: &mut Vec<Entry>) {
         let split = by_season.len() > 1;
         let extras: Vec<Episode> = parsed
             .iter()
-            .filter(|(_, p)| p.extra || p.episode.is_none())
+            .filter(|(_, p)| p.extra || (p.episode.is_none() && p.kind.is_none()))
             .map(|(path, p)| episode(path, p))
             .collect();
+        // Specials and movies next to the episodes are entries of their own.
+        for (path, p) in parsed.iter().filter(|(_, p)| !p.extra && p.episode.is_none() && p.kind.is_some()) {
+            out.push(single_file_entry(path, p, folder_audio, None, Some(&ctx.franchise_title)));
+        }
 
         for (i, (season, items)) in by_season.into_iter().enumerate() {
             let mut episodes: Vec<Episode> = items.iter().map(|(path, p)| episode(path, p)).collect();
@@ -137,9 +148,13 @@ fn collect(dir: &Path, ctx: &Context, depth: usize, out: &mut Vec<Entry>) {
                 (true, Some(s)) => format!("{}#s{s}", path_key(dir)),
                 _ => path_key(dir),
             };
+            let search = match show_name {
+                Some(show) => format!("{show} {title}"),
+                None => title.clone(),
+            };
             out.push(Entry {
                 key,
-                search_title: parse::search_title(&title, kind),
+                search_title: parse::search_title(&search, kind),
                 title,
                 kind,
                 season,
@@ -148,6 +163,7 @@ fn collect(dir: &Path, ctx: &Context, depth: usize, out: &mut Vec<Entry>) {
                 path: dir.to_path_buf(),
                 episodes,
                 extras: if i == 0 { extras.clone() } else { Vec::new() },
+                media_id: None,
             });
         }
     }
@@ -175,8 +191,9 @@ fn collect(dir: &Path, ctx: &Context, depth: usize, out: &mut Vec<Entry>) {
     }
 }
 
-/// Every video below a folder (for extras folders, which may nest).
-fn all_videos(dir: &Path) -> Vec<PathBuf> {
+/// Every video below a folder, sorted by name within each folder (extras folders and
+/// linked folders may nest).
+pub fn all_videos(dir: &Path) -> Vec<PathBuf> {
     let (mut files, dirs) = list_dir(dir);
     for d in dirs {
         files.extend(all_videos(&d));
@@ -184,15 +201,26 @@ fn all_videos(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn single_file_entry(path: &Path, p: &Parsed, inherited: Audio, folder_kind: Option<Kind>) -> Entry {
+/// `show`: the franchise title, put in front of the search when the file name lacks it.
+fn single_file_entry(
+    path: &Path,
+    p: &Parsed,
+    inherited: Audio,
+    folder_kind: Option<Kind>,
+    show: Option<&str>,
+) -> Entry {
     let kind = p.kind.or(folder_kind).unwrap_or(Kind::Movie);
     let title = match &p.episode_title {
-        Some(t) if p.episode.is_some() => format!("{} - {t}", p.title),
+        Some(t) if p.episode.is_some() || p.kind == Some(Kind::Special) => format!("{} - {t}", p.title),
         _ => p.title.clone(),
+    };
+    let search = match show.filter(|s| !parse::shares_word(&title, s)) {
+        Some(show) => format!("{show} {title}"),
+        None => title.clone(),
     };
     Entry {
         key: path_key(path),
-        search_title: parse::search_title(&title, kind),
+        search_title: parse::search_title(&search, kind),
         title,
         kind,
         season: p.season,
@@ -205,6 +233,7 @@ fn single_file_entry(path: &Path, p: &Parsed, inherited: Audio, folder_kind: Opt
             path: path.to_path_buf(),
         }],
         extras: Vec::new(),
+        media_id: None,
     }
 }
 

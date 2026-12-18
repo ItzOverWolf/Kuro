@@ -13,8 +13,26 @@ cached locally, so the library and player work without internet.
   watching* row, search, filters (watching / not started / completed / my list) and sorting.
 - **Automatic matching.** Folder and file names like `[Group] Show - 05 [1080p]`,
   `Show (2018) - S01E05 - Title`, `Show 2nd Season`, `[DUB S1] Show` and `Movie 1 - Title` are
-  understood. Each season, movie or OVA is matched to its AniList entry. A wrong match can be
-  fixed by hand (pencil icon on the details page).
+  understood. Each season, movie or OVA is matched to its AniList entry:
+  - "Season 1" never picks "Season 2", and "Season 3" never picks "Season 3 Part 2".
+  - A season folder named on its own ("The Final Season") is searched with the show's name.
+  - A folder with more episodes than its AniList entry continues into the part AniList splits
+    off ("Season 3" with 22 files → Season 3 and Season 3 Part 2).
+  - Specials (`OADE01`, `S04P03 - Special 1`) are matched one by one among the show's OVAs,
+    by their titles, so one "OADs" folder can hold several OVAs.
+  - A show tile named after the show uses your title language ("Shingeki no Kyojin" →
+    "Attack on Titan").
+- **Fixing things by hand**, on the details page:
+  - *Fix match* (pencil icon): pick the right AniList entry for a season, or for one part of it.
+  - *Link folder* (chain icon, or the button on a season you haven't downloaded): pick the
+    folder a season's episodes are in, inside your library or anywhere else. Kuro reads the
+    episode numbers from the file names: it takes only that season's files from a folder of
+    several seasons, counts numbering carried on from earlier seasons (`26`–`37`) from 1, and
+    keeps openings, endings and menus as extras. Files still downloading into a linked folder
+    show up as they finish.
+  - *Link file* (chain icon on an episode row): pick the video for that one episode. It
+    replaces the file there, which stays playable under extras.
+  - Unlink a folder under the season's title, or a file with its chain icon.
 - **Details page.** Banner, cover, description, genres and score. Seasons, movies and OVAs of a
   series appear as tabs. The episode list shows titles (from MyAnimeList), progress, when you
   last watched, and greyed-out rows for episodes you haven't downloaded.

@@ -44,6 +44,8 @@ export interface EpisodeView {
   path: string;
   fileName: string;
   progress: Progress | null;
+  /** The folder or file you linked that brought this file in ("Link folder" / "Link file"). */
+  link: string | null;
 }
 
 export interface EntryView {
@@ -177,6 +179,17 @@ export interface FetchReport {
   offline: boolean;
 }
 
+/** What "Link folder" found in the folder. */
+export interface LinkReport {
+  episodes: number;
+  extras: number;
+  first: number | null;
+  last: number | null;
+}
+
+/** Same list as VIDEO_EXTENSIONS in crates/core/src/model.rs. */
+const VIDEO_EXTENSIONS = ["mkv", "mp4", "m4v", "avi", "webm", "mov", "wmv", "ts", "m2ts", "flv", "ogm"];
+
 export interface FetchProgress {
   done: number;
   total: number;
@@ -218,6 +231,12 @@ export const api = {
   fetchMetadata: (force = false) => invoke<FetchReport>("fetch_metadata", { force }),
   search: (query: string) => invoke<Media[]>("search_anime", { query }),
   setMatch: (entryKey: string, anilistId: number | null) => invoke<void>("set_match", { entryKey, anilistId }),
+  /** Every episode in the folder (numbered from the file names) is this AniList entry. */
+  linkFolder: (anilistId: number, path: string) => invoke<LinkReport>("link_folder", { anilistId, path }),
+  /** This file is episode `number` of the AniList entry. */
+  linkFile: (anilistId: number, path: string, number: number | null) =>
+    invoke<void>("link_file", { anilistId, path, number }),
+  unlink: (path: string) => invoke<void>("unlink", { path }),
   addToList: (anilistId: number) => invoke<void>("add_to_list", { anilistId }),
   removeFromList: (anilistId: number) => invoke<void>("remove_from_list", { anilistId }),
   setWatched: (paths: string[], watched: boolean) => invoke<void>("set_watched", { paths, watched }),
@@ -233,8 +252,14 @@ export const api = {
   /** Username or list link; "" clears it. Returns the cleaned-up username. */
   setMalUser: (input: string) => invoke<string | null>("set_mal_user", { input }),
   openMal: (id: number) => invoke<void>("open_mal", { id }),
-  pickFolder: async (): Promise<string | null> =>
-    inTauri ? ((await open({ directory: true, multiple: false })) as string | null) : null,
+  pickFolder: async (defaultPath?: string): Promise<string | null> =>
+    inTauri ? ((await open({ directory: true, multiple: false, defaultPath })) as string | null) : null,
+  pickVideo: async (defaultPath?: string): Promise<string | null> =>
+    inTauri
+      ? ((await open({ multiple: false, defaultPath, filters: [{ name: "Videos", extensions: VIDEO_EXTENSIONS }] })) as
+          | string
+          | null)
+      : null,
   pickMpv: async (): Promise<string | null> =>
     inTauri
       ? ((await open({ multiple: false, filters: [{ name: "mpv", extensions: ["exe"] }] })) as string | null)
