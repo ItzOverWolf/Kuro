@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/core", "src-tauri"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.dev.package."*"]
+# Dependencies are compiled with optimisations so debug builds stay snappy.
+opt-level = 2
