@@ -1,11 +1,29 @@
 # Kuro 黒
 
-An offline anime library and player for your desktop: point it at the folder where you keep
-your downloads and it shows them as a poster grid, with banners, descriptions, episode lists,
-watch progress and a real player (sub/dub, subtitles, speed, picture-in-picture).
+**Your own anime library, like Plex or Jellyfin, rebuilt in Rust as a desktop app.**
+
+Point Kuro at the folder where you keep your anime and it turns it into a poster grid with
+banners, descriptions, episode lists, watch progress and a real player (sub/dub, subtitles,
+speed, picture-in-picture).
+
+Like Plex and Jellyfin, Kuro organizes video files you already have and fetches artwork and
+info for them. Unlike them, there is no server to run and no account to make, and it is built
+for anime: every season, movie, OVA and special is matched to its own AniList entry, dub and
+sub copies of a season are paired, and episode titles come from MyAnimeList.
+
+| | Kuro | Plex / Jellyfin |
+|---|---|---|
+| Runs as | A desktop app (Rust + Tauri) | A media server you watch through apps or a browser |
+| Made for | Anime: seasons, cours, OVAs, sub/dub | Movies, TV, music, photos |
+| Info from | AniList and MyAnimeList | TMDB, TheTVDB and others |
+| Player | mpv inside the window: MKV, HEVC 10-bit and styled ASS subtitles play as they are | Server transcoding, or the client's own player |
+| Account | None | A Plex account, or Jellyfin users on your server |
 
 Kuro goes online only to fetch artwork and info the first time it sees a show. Everything is
 cached locally, so the library and player work without internet.
+
+> Kuro plays files that are already on your computer. It does not download, stream or share
+> anime. See the [disclaimer](#disclaimer).
 
 ## Features
 
@@ -147,8 +165,9 @@ Run the tests with `cargo test -p kuro-core`.
 ## Data and privacy
 
 The database (`kuro.db`) and cached images live in `%APPDATA%\dev.kuro.library\`. The only
-network requests go to AniList, Jikan and the AniList image CDN, and they send show titles
-only.
+network requests go to AniList, Jikan and Kitsu (show titles and ids, to look up info and
+episode titles), their image servers (covers and banners), and MyAnimeList (the public list
+of the username you enter in the MyAnimeList tab). There is no telemetry.
 
 ## Ideas for later
 
@@ -159,3 +178,21 @@ only.
 - Read audio and subtitle tracks with ffprobe instead of guessing from names
 - Optional AniList account sync for your watch list
 - Keep progress when files move, by identifying episodes with a file hash instead of the path
+
+## Disclaimer
+
+- **Your own files only.** Kuro organizes and plays video files that are already on your
+  computer. It does not download, host, stream or share any anime, and it contains no links to
+  such content. Make sure you have the right to the files you add to it.
+- **Not affiliated.** Kuro is an independent hobby project. It is not affiliated with,
+  endorsed by or sponsored by Plex, Jellyfin, AniList, MyAnimeList, Jikan, Kitsu, mpv, or any
+  anime studio or publisher. Their names are used only to describe what Kuro works with or is
+  like, and their trademarks belong to their owners.
+- **Show info and artwork** (titles, descriptions, covers, banners, episode titles) come from
+  AniList, MyAnimeList (through Jikan) and Kitsu, and belong to their owners. Kuro keeps a copy
+  on your computer for your own use, and looks each show up once. Using those services is
+  subject to their own terms.
+- **MyAnimeList tab.** It reads the public list of the username you enter. It never logs in or
+  changes anything on MyAnimeList.
+- **No warranty.** Kuro is early software (version 0.1), provided as is, without warranty of
+  any kind. Back up `%APPDATA%\dev.kuro.library\` if your watch history matters to you.
