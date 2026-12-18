@@ -62,3 +62,43 @@ export function fraction(p: Progress | null | undefined): number {
 export function inProgress(p: Progress | null | undefined): boolean {
   return !!p && !p.watched && p.position > 15;
 }
+
+/** A chapter as mpv lists it: where it starts, and its name when the file gives one. */
+export type Chapter = { title?: string; time: number };
+
+/** A stretch the player offers to skip: an opening or an ending (credits). */
+export type SkipPart = { kind: "intro" | "outro"; start: number; end: number };
+
+// Opening song: "OP", "OP2", "NCOP", "Opening", "Opening Credits", "Opening Theme"...
+const OPENING = /^(?:nc)?op\s*\d*$|\bopening\b/i;
+// "Intro" is often the cold open before the opening (story you'd miss), so it only counts
+// when it's as long as an opening song.
+const INTRO = /^intro(?:duction)?$/i;
+// Ending: "ED", "ED1", "NCED", "Ending", "Outro", "Credits", "End Credits", "Closing Credits".
+const ENDING = /^(?:nc)?ed\s*\d*$|\bending\b|^(?:outro|credits|end\s*credits|closing(?:\s*credits)?)$/i;
+
+/**
+ * The opening and ending of a file, from its chapter names. Files without named chapters
+ * (or with only "Chapter 1, 2, ...") have none, so no Skip button shows for them.
+ * The last chapter runs to `duration`, so an ending there is only known once that is.
+ */
+export function skipParts(chapters: Chapter[], duration: number): SkipPart[] {
+  const sorted = [...chapters].sort((a, b) => a.time - b.time);
+  const parts: SkipPart[] = [];
+  sorted.forEach((c, i) => {
+    const title = (c.title ?? "").trim();
+    const end = sorted[i + 1]?.time ?? duration;
+    const length = end - c.time;
+    if ((OPENING.test(title) && length >= 20 && length <= 240) || (INTRO.test(title) && length >= 75 && length <= 110)) {
+      parts.push({ kind: "intro", start: c.time, end });
+    } else if (ENDING.test(title) && length >= 15 && length <= 600) {
+      parts.push({ kind: "outro", start: c.time, end });
+    }
+  });
+  return parts;
+}
+
+/** The part playing at `time`, if any; it goes away a second before the part ends. */
+export function skipPartAt(parts: SkipPart[], time: number): SkipPart | null {
+  return parts.find((p) => time >= p.start - 0.5 && time < p.end - 1) ?? null;
+}

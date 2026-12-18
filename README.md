@@ -73,12 +73,15 @@ cached locally, so the library and player work without internet.
 - **Player.** Episodes play inside Kuro's window. [mpv](https://mpv.io) draws the video, so
   MKV, HEVC 10-bit and styled ASS subtitles play without trouble. The control bar under the
   video has play/pause, a seek bar (with chapter marks), previous/next episode, back/forward
-  10 seconds, volume and mute, the time, **Skip intro**, Sub/Dub, and dropdowns for speed,
-  audio track and subtitles, plus mini player and fullscreen. *Skip intro* jumps to the end of
-  the file's Opening chapter (it lights up while the opening plays), or 85 seconds ahead when
-  the file has no chapters. Fullscreen and the mini player apply to the whole Kuro window; in
-  fullscreen, mpv's own controls appear when you move the mouse. To use a separate mpv window
-  instead, turn off *Play inside Kuro* in Settings. Shortcuts:
+  10 seconds, volume and mute, the time, **Skip intro / Skip outro**, Sub/Dub, and dropdowns
+  for speed, audio track and subtitles, plus mini player and fullscreen. The Skip button
+  appears only while the opening or ending plays, and jumps to its end; skipping an ending
+  that runs to the end of the file goes on to the next episode. Kuro finds them by the file's
+  chapter names (*OP*, *Opening*, *ED*, *Ending*, *Credits*...); a chapter called *Intro*
+  counts only when it's as long as an opening song, since it's often the cold open. Files
+  without such chapters get no Skip button. Fullscreen and the mini player apply to the whole
+  Kuro window; in fullscreen, mpv's own controls appear when you move the mouse. To use a
+  separate mpv window instead, turn off *Play inside Kuro* in Settings. Shortcuts:
 
   | Keys | Action |
   |---|---|

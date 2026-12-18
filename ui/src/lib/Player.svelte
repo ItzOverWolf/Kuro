@@ -8,7 +8,8 @@
   // over the video.
   import { onMount, tick } from "svelte";
   import { api, on, onReady, type Bounds } from "./api";
-  import { clock } from "./util";
+  import { fade } from "svelte/transition";
+  import { clock, skipPartAt, skipParts, type Chapter } from "./util";
 
   let {
     entryKey,
@@ -32,7 +33,6 @@
     forced?: boolean;
     external?: boolean;
   };
-  type Chapter = { title?: string; time: number };
 
   let stage: HTMLDivElement;
   let current = $state(path);
@@ -80,14 +80,10 @@
   const subTracks = $derived(tracks.filter((t) => t.type === "sub"));
   const shownTime = $derived(dragging ?? time);
 
-  /** The opening, when the file has a chapter for it. */
-  const opening = $derived.by(() => {
-    const i = chapters.findIndex((c) => /^\s*(op|opening|intro)\b|\bopening\b/i.test(c.title ?? ""));
-    if (i < 0) return null;
-    const end = chapters[i + 1]?.time ?? chapters[i].time + 90;
-    return end - chapters[i].time >= 20 && end - chapters[i].time <= 240 ? { start: chapters[i].time, end } : null;
-  });
-  const inOpening = $derived(!!opening && time >= opening.start - 0.5 && time < opening.end - 2);
+  /** The opening and ending, from the file's chapter names; the Skip button shows only
+   *  while one of them plays. */
+  const parts = $derived(skipParts(chapters, duration));
+  const skipping = $derived(skipPartAt(parts, time));
 
   function bounds(): Bounds {
     const r = stage.getBoundingClientRect();
@@ -126,11 +122,16 @@
     api.playerCommand(["quit"]).catch(() => onFailed("")); // nothing playing: just close
   }
 
-  /** Jump past the opening: to the end of its chapter when there is one, else 85 s ahead.
-   *  Button seeks are exact; mpv's default relative seek lands on the nearest keyframe. */
-  function skipIntro() {
-    if (opening && time < opening.end - 2) command("seek", opening.end, "absolute");
-    else command("seek", 85, "relative+exact");
+  /** Jump to the end of the opening or ending playing now. An ending that runs to the end
+   *  of the file finishes it: the episode counts as watched and the next one starts (mpv
+   *  only finishes a file while playing, so this also unpauses).
+   *  Button seeks are exact; mpv's default seek lands on the nearest keyframe. */
+  function skip() {
+    if (!skipping) return;
+    if (skipping.end >= duration - 1) {
+      command("set_property", "pause", false);
+      command("seek", 100, "absolute-percent+exact");
+    } else command("seek", skipping.end, "absolute+exact");
   }
 
   // Seek bar: preview while dragging (keyframe seeks are fast), exact seek on release.
@@ -359,10 +360,17 @@
 
         <div class="grow"></div>
 
-        <button class="btn skip" class:primary={inOpening} class:ghost={!inOpening} title={opening ? "Skip the opening" : "Jump ahead 85 seconds"} onclick={skipIntro}>
-          Skip intro
-          <svg viewBox="0 0 24 24"><path d="M4 5v14l9-7zM13 5v14l9-7z" fill="currentColor" /></svg>
-        </button>
+        {#if skipping}
+          <button
+            class="btn primary skip"
+            title={skipping.kind === "intro" ? "Skip the opening" : "Skip the ending"}
+            onclick={skip}
+            transition:fade={{ duration: 150 }}
+          >
+            {skipping.kind === "intro" ? "Skip intro" : "Skip outro"}
+            <svg viewBox="0 0 24 24"><path d="M4 5v14l9-7zM13 5v14l9-7z" fill="currentColor" /></svg>
+          </button>
+        {/if}
 
         <button class="btn ghost" title="Switch Sub / Dub (Ctrl+D)" onclick={() => command("script-message", "kuro-dub-toggle")}>Sub / Dub</button>
 
