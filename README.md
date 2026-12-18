@@ -196,3 +196,8 @@ of the username you enter in the MyAnimeList tab). There is no telemetry.
   changes anything on MyAnimeList.
 - **No warranty.** Kuro is early software (version 0.1), provided as is, without warranty of
   any kind. Back up `%APPDATA%\dev.kuro.library\` if your watch history matters to you.
+
+## License
+
+Kuro is open source under the [MIT License](LICENSE): you can use, change and share it, including
+in your own projects, as long as you keep the copyright notice. It comes with no warranty.
