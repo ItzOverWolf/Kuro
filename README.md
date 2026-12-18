@@ -6,6 +6,8 @@ Point Kuro at the folder where you keep your anime and it turns it into a poster
 banners, descriptions, episode lists, watch progress and a real player (sub/dub, subtitles,
 speed, picture-in-picture).
 
+![Kuro's library: a Continue watching row and a poster grid of shows](docs/screenshots/library.png)
+
 Like Plex and Jellyfin, Kuro organizes video files you already have and fetches artwork and
 info for them. Unlike them, there is no server to run and no account to make, and it is built
 for anime: every season, movie, OVA and special is matched to its own AniList entry, dub and
@@ -24,6 +26,13 @@ cached locally, so the library and player work without internet.
 
 > Kuro plays files that are already on your computer. It does not download, stream or share
 > anime. See the [disclaimer](#disclaimer).
+
+## Screenshots
+
+| Show page | Episode list |
+|---|---|
+| ![A show's page: banner, cover, description, Resume button, Sub/Dub toggle and a strip of every season](docs/screenshots/detail-top.png) | ![The episode list: episode titles, watch progress, and a missing episode marked Not downloaded with a Link file button](docs/screenshots/detail-episodes.png) |
+| Banner, info and genres from AniList, Resume, Sub/Dub, and every season, movie and OVA of the series in one strip. | Episode titles, progress per episode, and episodes you don't have yet, ready to link to a file. |
 
 ## Features
 
